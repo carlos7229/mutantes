@@ -50,6 +50,7 @@ class AgentOrchestrator(
     private val ttsGateway: TtsGateway,
     private val wakeWordDetector: WakeWordDetector = WakeWordDetector(),
     private val settingsFlow: StateFlow<AgentSettings>,
+    private val adaptiveMemory: com.vozagent.app.domain.memory.AdaptiveMemoryRepository? = null,
     private val localLlmAvailableProvider: () -> Boolean = { false },
     private val localLlmNameProvider: () -> String = { "Sin modelo LLM cargado" },
     private val onRequestStopService: () -> Unit = {},
@@ -107,12 +108,58 @@ class AgentOrchestrator(
     )
     val runtime: StateFlow<AgentRuntimeSnapshot> = _runtime.asStateFlow()
 
+    private val conversationMemory = ArrayDeque<String>(10)
     private var speechCollectorJob: Job? = null
     private var commandWindowTimeoutJob: Job? = null
     private var lastExecutedPlan: AgentActionPlan? = null
     private var lastDraftedMessage: String? = null
     private var pendingInteraction: PendingInteraction? = null
     private var isAwakeForCommand: Boolean = false
+
+    fun recentConversationTurns(): List<String> = synchronized(conversationMemory) {
+        conversationMemory.toList()
+    }
+
+    fun refreshLlmProviderStatus() {
+        _runtime.update {
+            it.copy(
+                localLlmAvailable = localLlmAvailableProvider(),
+                localLlmProviderName = localLlmNameProvider()
+            )
+        }
+    }
+
+    /**
+     * Allows the user to correct any past utterance from the UI so VozAgent immediately learns
+     * a personal routine and records a high-priority training example for LoRA fine-tuning.
+     */
+    suspend fun teachCorrection(originalUtterance: String, correctedCommand: String): String {
+        val cleanOrig = originalUtterance.trim()
+        val cleanTarget = correctedCommand.trim()
+        if (cleanOrig.isBlank() || cleanTarget.isBlank()) {
+            return "Escribe la acción correcta para enseñarle a VozAgent."
+        }
+        val mem = adaptiveMemory ?: return "Memoria adaptativa no disponible."
+        mem.learnRoutine(triggerPhrase = cleanOrig, targetCommand = cleanTarget)
+
+        val interpreted = interpreter.interpret(cleanTarget, null)
+        if (interpreted != null) {
+            mem.recordTrainingExample(
+                com.vozagent.app.domain.memory.TrainingExample(
+                    id = UUID.randomUUID().toString(),
+                    timestampMs = clockMillis(),
+                    packageName = null,
+                    appDisplayName = "Corrección del usuario",
+                    visibleNodes = emptyList(),
+                    userUtterance = cleanOrig,
+                    expectedSummary = interpreted.summary,
+                    expectedPlanJson = com.vozagent.app.domain.nlu.LocalLlmInterpreter.serializePlanToJson(interpreted),
+                    source = com.vozagent.app.domain.memory.TrainingExampleSource.USER_CORRECTION
+                )
+            )
+        }
+        return "Aprendido: cuando digas «$cleanOrig» ejecutaré «$cleanTarget»."
+    }
     private var isFollowUpSession: Boolean = false
 
     init {
@@ -587,6 +634,7 @@ class AgentOrchestrator(
         // Capture foreground screen snapshot BEFORE updating UI transcript so VozAgent never reads its own new card
         val snapshot = accessibilityGateway.captureScreenSnapshot()
         val screenContext = ScreenContextAnalyzer.analyze(snapshot)
+        appendConversationTurn("Usuario (${screenContext.appDisplayName}): $primaryUtterance")
 
         _runtime.update {
             it.copy(
@@ -596,10 +644,25 @@ class AgentOrchestrator(
             )
         }
 
-        // Try primary transcript first, then N-best acoustic alternatives for much higher accuracy
-        var matchedUtterance = primaryUtterance
-        var plan: AgentActionPlan? = null
+        // 0. Check learned personal voice routines & rewrite learned aliases from AdaptiveMemory
+        val expandedCandidates = mutableListOf<String>()
         for (candidate in candidates) {
+            val routine = adaptiveMemory?.findMatchingRoutine(candidate, snapshot?.packageName)
+            if (routine != null) {
+                expandedCandidates.add(routine.targetCommand)
+            }
+            val aliased = adaptiveMemory?.applyAliases(candidate, snapshot?.packageName) ?: candidate
+            expandedCandidates.add(aliased)
+            if (aliased != candidate) {
+                expandedCandidates.add(candidate)
+            }
+        }
+        val finalCandidates = expandedCandidates.distinct()
+
+        // Try primary/personalized transcript first, then N-best acoustic alternatives for much higher accuracy
+        var matchedUtterance = finalCandidates.firstOrNull() ?: primaryUtterance
+        var plan: AgentActionPlan? = null
+        for (candidate in finalCandidates) {
             val interpreted = interpreter.interpret(candidate, snapshot)
             if (interpreted != null) {
                 plan = interpreted
@@ -610,7 +673,7 @@ class AgentOrchestrator(
 
         // Screen-aware contextual fallback: ONLY for short direct labels on external apps (NEVER inside VozAgent itself)
         if (plan == null && snapshot != null && snapshot.nodes.isNotEmpty()) {
-            plan = buildContextualScreenPlan(primaryUtterance, snapshot, screenContext)
+            plan = buildContextualScreenPlan(matchedUtterance, snapshot, screenContext)
         }
 
         if (plan == null) {
@@ -728,6 +791,25 @@ class AgentOrchestrator(
         for (index in actions.indices) {
             val action = actions[index]
             val remaining = if (index < actions.lastIndex) actions.subList(index + 1, actions.size) else emptyList()
+
+            // Local LLM agentic AskUser tool: asks a natural screen-grounded question with options
+            if (action is AgentAction.AskUser) {
+                val quick = action.quickReplies.ifEmpty { listOf("Leer pantalla", "Cancelar") }
+                val interaction = PendingInteraction.ClarifyIntent(
+                    originalUtterance = utterance,
+                    proposedActions = action.proposedActions.takeIf { it.isNotEmpty() },
+                    proposedSummary = plan.summary,
+                    prompt = action.question,
+                    quickReplies = quick
+                )
+                pendingInteraction = interaction
+                val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+                appendConversationTurn("VozAgent: ${action.question}")
+                recordExecution(utterance, plan.summary, plan.source, true, action.question, latency)
+                speakWithoutEcho(action.question)
+                enterWaitingForUserResponseState(interaction)
+                return ActionExecutionResult(true, action.question)
+            }
 
             // Critical pre-execution guard: verify messaging/typing actions actually make sense on the visible screen
             val isUnconfirmedDirectAction = index == 0 && when (action) {
@@ -901,6 +983,36 @@ class AgentOrchestrator(
             feedback = finalFeedback,
             latencyMs = latency
         )
+        appendConversationTurn("VozAgent: $finalFeedback")
+
+        // Automatically collect privacy-safe training examples for local Few-Shot RAG & LoRA export
+        // (initialSnapshot is null on Financial Shield apps -> strictly excluded!)
+        val mem = adaptiveMemory
+        if (lastResult.success && mem != null && !endedSessionExplicitly) {
+            val nonMetaActions = actions.none {
+                it is AgentAction.LearnAlias ||
+                    it is AgentAction.LearnRoutine ||
+                    it is AgentAction.RepeatLast ||
+                    it is AgentAction.ShowHelp
+            }
+            val safeSnapshot = initialSnapshot
+            val safeContext = initialContext ?: ScreenContextAnalyzer.analyze(safeSnapshot)
+            if (nonMetaActions && safeSnapshot != null && !safeContext.isVozAgent) {
+                mem.recordTrainingExample(
+                    com.vozagent.app.domain.memory.TrainingExample(
+                        id = UUID.randomUUID().toString(),
+                        timestampMs = clockMillis(),
+                        packageName = safeSnapshot.packageName,
+                        appDisplayName = safeContext.appDisplayName,
+                        visibleNodes = safeContext.visibleHighlights,
+                        userUtterance = utterance,
+                        expectedSummary = plan.summary,
+                        expectedPlanJson = com.vozagent.app.domain.nlu.LocalLlmInterpreter.serializePlanToJson(plan),
+                        source = com.vozagent.app.domain.memory.TrainingExampleSource.SUCCESSFUL_EXECUTION
+                    )
+                )
+            }
+        }
 
         speakWithoutEcho(finalFeedback)
 
@@ -911,6 +1023,15 @@ class AgentOrchestrator(
 
         finishCommandTurn(keepSessionAlive = shouldKeepFollowUp)
         return lastResult.copy(spokenFeedback = finalFeedback)
+    }
+
+    private fun appendConversationTurn(turn: String) {
+        synchronized(conversationMemory) {
+            if (conversationMemory.size >= 8) {
+                conversationMemory.removeFirst()
+            }
+            conversationMemory.addLast(turn)
+        }
     }
 
     private suspend fun executeSingleAction(action: AgentAction): ActionExecutionResult = when (action) {
@@ -950,10 +1071,38 @@ class AgentOrchestrator(
 
         AgentAction.ShowHelp -> ActionExecutionResult(
             success = true,
-            spokenFeedback = "Puedes decir: abre WhatsApp y busca el chat amor. Si hay varios chats te preguntaré cuál abrir, y antes de enviar te pediré confirmación."
+            spokenFeedback = "Puedes controlar cualquier app por voz, o enseñarme diciendo: recuerda que amor corona es Amorcito, o cuando diga noticias haz buscar noticias en Google."
         )
 
         is AgentAction.SpeakResponse -> ActionExecutionResult(true, action.message)
+
+        is AgentAction.LearnAlias -> {
+            val mem = adaptiveMemory
+            if (mem == null) {
+                ActionExecutionResult(false, "La memoria adaptativa no está disponible.")
+            } else {
+                val activePkg = accessibilityGateway.currentPackageName()
+                    ?.takeUnless { it == "com.vozagent.app" }
+                mem.learnAlias(action.spokenPhrase, action.targetLabel, activePkg)
+                ActionExecutionResult(
+                    true,
+                    "Perfecto, recordaré que «${action.spokenPhrase}» se refiere a «${action.targetLabel}»."
+                )
+            }
+        }
+
+        is AgentAction.LearnRoutine -> {
+            val mem = adaptiveMemory
+            if (mem == null) {
+                ActionExecutionResult(false, "La memoria adaptativa no está disponible.")
+            } else {
+                mem.learnRoutine(action.triggerPhrase, action.targetCommand)
+                ActionExecutionResult(
+                    true,
+                    "Listo, aprendí tu rutina: cuando digas «${action.triggerPhrase}» ejecutaré «${action.targetCommand}»."
+                )
+            }
+        }
 
         else -> executor.execute(action)
     }

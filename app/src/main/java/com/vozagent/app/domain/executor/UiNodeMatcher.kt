@@ -65,16 +65,61 @@ object UiNodeMatcher {
             .take(maxResults)
     }
 
+    private val emojiSpokenMap: Map<String, String> = mapOf(
+        "👑" to " corona ",
+        "❤" to " corazon ",
+        "❤️" to " corazon ",
+        "🧡" to " corazon ",
+        "💛" to " corazon ",
+        "💚" to " corazon ",
+        "💙" to " corazon ",
+        "💜" to " corazon ",
+        "🖤" to " corazon ",
+        "🤍" to " corazon ",
+        "💕" to " corazones ",
+        "💖" to " corazon ",
+        "😍" to " amor ",
+        "🥰" to " amor ",
+        "😘" to " beso ",
+        "🔥" to " fuego ",
+        "⭐" to " estrella ",
+        "🌟" to " estrella ",
+        "✨" to " brillo ",
+        "🙏" to " bendicion ",
+        "🌹" to " rosa ",
+        "🌸" to " flor ",
+        "🦋" to " mariposa ",
+        "🏠" to " casa ",
+        "💼" to " trabajo "
+    )
+
+    private fun expandEmojisToSpanish(raw: String): String {
+        var expanded = raw
+        for ((emoji, word) in emojiSpokenMap) {
+            if (expanded.contains(emoji)) {
+                expanded = expanded.replace(emoji, word)
+            }
+        }
+        return expanded
+    }
+
     private fun scoreNode(
         node: UiNodeInfo,
         normQuery: String,
         queryTokens: Set<String>
     ): Double {
-        val candidates = listOfNotNull(
+        val rawLabels = listOfNotNull(
             node.text?.takeIf { it.isNotBlank() },
             node.contentDescription?.takeIf { it.isNotBlank() }
-        ).map { SpanishTextNormalizer.normalize(it) }
+        )
+        val candidates = rawLabels
+            .flatMap { raw ->
+                val plain = SpanishTextNormalizer.normalize(raw)
+                val withEmojis = SpanishTextNormalizer.normalize(expandEmojisToSpanish(raw))
+                listOf(plain, withEmojis)
+            }
             .filter { it.isNotBlank() }
+            .distinct()
 
         if (candidates.isEmpty()) return 0.0
 

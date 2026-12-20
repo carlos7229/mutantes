@@ -42,6 +42,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickLocalLlmModelLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.importLocalLlmModel(uri)
+        }
+    }
+
+    private val pickLoraAdapterLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.importLoraAdapter(uri)
+        }
+    }
+
+    private val exportDatasetLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/jsonl")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.exportTrainingDataset(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -71,6 +95,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onPickModelZip = {
                         pickModelZipLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                    },
+                    onPickLocalLlmModel = {
+                        pickLocalLlmModelLauncher.launch(arrayOf("*/*"))
+                    },
+                    onPickLoraAdapter = {
+                        pickLoraAdapterLauncher.launch(arrayOf("*/*"))
+                    },
+                    onExportTrainingDataset = {
+                        exportDatasetLauncher.launch("vozagent-training-dataset.jsonl")
                     }
                 )
             }

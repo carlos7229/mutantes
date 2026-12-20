@@ -155,6 +155,25 @@ sealed interface AgentAction {
 
     @Serializable
     data class SpeakResponse(val message: String) : AgentAction
+
+    @Serializable
+    data class AskUser(
+        val question: String,
+        val quickReplies: List<String> = emptyList(),
+        val proposedActions: List<AgentAction> = emptyList()
+    ) : AgentAction
+
+    @Serializable
+    data class LearnAlias(
+        val spokenPhrase: String,
+        val targetLabel: String
+    ) : AgentAction
+
+    @Serializable
+    data class LearnRoutine(
+        val triggerPhrase: String,
+        val targetCommand: String
+    ) : AgentAction
 }
 
 /**

@@ -22,3 +22,8 @@
 -keepclasseswithmembers class com.vozagent.app.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Keep MediaPipe LLM Inference JNI bindings intact for R8/ProGuard
+-keep class com.google.mediapipe.tasks.genai.** { *; }
+-keep class com.google.mediapipe.framework.** { *; }
+-dontwarn com.google.mediapipe.**

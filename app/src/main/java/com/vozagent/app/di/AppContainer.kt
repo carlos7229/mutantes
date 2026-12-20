@@ -3,6 +3,8 @@ package com.vozagent.app.di
 import android.content.Context
 import com.vozagent.app.data.executor.AndroidDeviceActionExecutor
 import com.vozagent.app.data.executor.AndroidTtsGateway
+import com.vozagent.app.data.llm.MediaPipeLocalLlmProvider
+import com.vozagent.app.data.memory.FileAdaptiveMemoryRepository
 import com.vozagent.app.data.preferences.AgentSettingsRepository
 import com.vozagent.app.data.speech.AndroidOnDeviceSpeechEngine
 import com.vozagent.app.data.speech.HybridSpeechEngine
@@ -16,7 +18,6 @@ import com.vozagent.app.domain.nlu.HybridCommandInterpreter
 import com.vozagent.app.domain.nlu.LlmInferenceProvider
 import com.vozagent.app.domain.nlu.LocalLlmInterpreter
 import com.vozagent.app.domain.nlu.RuleBasedSpanishInterpreter
-import com.vozagent.app.domain.nlu.StubLocalLlmProvider
 import com.vozagent.app.domain.orchestrator.AgentOrchestrator
 import com.vozagent.app.domain.security.SensitiveAppGuard
 import com.vozagent.app.service.AccessibilityBridge
@@ -24,9 +25,10 @@ import com.vozagent.app.service.VozListeningService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
- * Explicit, zero-reflection Dependency Injection container for VozAgent.
+ * Explicit, zero-reflection Dependency Injection container for VozAgent (100% offline).
  */
 class AppContainer(private val appContext: Context) {
 
@@ -36,6 +38,8 @@ class AppContainer(private val appContext: Context) {
         context = appContext,
         scope = applicationScope
     )
+
+    val adaptiveMemoryRepository: FileAdaptiveMemoryRepository = FileAdaptiveMemoryRepository(appContext)
 
     val modelManager: VoskModelManager = VoskModelManager(appContext)
 
@@ -62,11 +66,18 @@ class AppContainer(private val appContext: Context) {
 
     val ttsGateway: TtsGateway = AndroidTtsGateway(appContext)
 
-    val llmProvider: LlmInferenceProvider = StubLocalLlmProvider()
+    val mediaPipeLlmProvider: MediaPipeLocalLlmProvider = MediaPipeLocalLlmProvider(appContext)
+    val llmProvider: LlmInferenceProvider = mediaPipeLlmProvider
 
     val ruleInterpreter: RuleBasedSpanishInterpreter = RuleBasedSpanishInterpreter()
 
-    val localLlmInterpreter: LocalLlmInterpreter = LocalLlmInterpreter(llmProvider)
+    private var orchestratorRef: AgentOrchestrator? = null
+
+    val localLlmInterpreter: LocalLlmInterpreter = LocalLlmInterpreter(
+        provider = llmProvider,
+        adaptiveMemory = adaptiveMemoryRepository,
+        recentConversationProvider = { orchestratorRef?.recentConversationTurns().orEmpty() }
+    )
 
     val hybridInterpreter: HybridCommandInterpreter = HybridCommandInterpreter(
         ruleInterpreter = ruleInterpreter,
@@ -87,8 +98,16 @@ class AppContainer(private val appContext: Context) {
         accessibilityGateway = accessibilityGateway,
         ttsGateway = ttsGateway,
         settingsFlow = settingsRepository.settings,
+        adaptiveMemory = adaptiveMemoryRepository,
         localLlmAvailableProvider = { localLlmInterpreter.isAvailable },
         localLlmNameProvider = { localLlmInterpreter.providerName },
         onRequestStopService = { VozListeningService.stop(appContext) }
-    )
+    ).also { created ->
+        orchestratorRef = created
+        // Lazily initialize any previously imported local MediaPipe .task model in the background
+        applicationScope.launch {
+            mediaPipeLlmProvider.initializeIfInstalled()
+            created.refreshLlmProviderStatus()
+        }
+    }
 }

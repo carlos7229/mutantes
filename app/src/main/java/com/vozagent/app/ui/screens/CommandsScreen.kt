@@ -20,15 +20,24 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -45,11 +54,18 @@ private data class CommandCategory(
 
 private val defaultCommandCatalog = listOf(
     CommandCategory(
+        title = "Enseñar a VozAgent (aprendizaje local)",
+        examples = listOf(
+            "recuerda que amor corona es Amorcito",
+            "cuando diga noticias haz buscar noticias de Colombia en Google"
+        )
+    ),
+    CommandCategory(
         title = "Flujos encadenados (multipaso)",
         examples = listOf(
             "abre WhatsApp, después busca el chat amor, dicta hola cómo estás y dale enviar",
-            "abre ajustes y baja",
-            "sube el volumen y enciende la linterna"
+            "youtube y busca salsa",
+            "google y busca noticias de mañana"
         )
     ),
     CommandCategory(
@@ -75,9 +91,12 @@ private val defaultCommandCatalog = listOf(
 fun CommandsScreen(
     history: List<CommandExecutionRecord>,
     onRunCommand: (String) -> Unit,
+    onTeachCorrection: (originalUtterance: String, correctedCommand: String) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var teachingRecord by remember { mutableStateOf<CommandExecutionRecord?>(null) }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -86,11 +105,11 @@ fun CommandsScreen(
     ) {
         item {
             Text(
-                text = "Comandos locales",
+                text = "Comandos y Entrenamiento",
                 style = MaterialTheme.typography.headlineMedium
             )
             Text(
-                text = "Toca cualquier comando para probarlo ahora mismo en tu dispositivo.",
+                text = "Toca cualquier comando para probarlo, o pulsa «Enseñar» en el historial para que VozAgent aprenda de tu uso.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -166,14 +185,31 @@ fun CommandsScreen(
             }
         } else {
             items(history, key = { it.id }) { record ->
-                HistoryCard(record)
+                HistoryCard(
+                    record = record,
+                    onTeachClick = { teachingRecord = record }
+                )
             }
         }
+    }
+
+    teachingRecord?.let { rec ->
+        TeachCorrectionDialog(
+            originalUtterance = rec.utterance,
+            onDismiss = { teachingRecord = null },
+            onSave = { corrected ->
+                onTeachCorrection(rec.utterance, corrected)
+                teachingRecord = null
+            }
+        )
     }
 }
 
 @Composable
-private fun HistoryCard(record: CommandExecutionRecord) {
+private fun HistoryCard(
+    record: CommandExecutionRecord,
+    onTeachClick: () -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -208,7 +244,7 @@ private fun HistoryCard(record: CommandExecutionRecord) {
                 ) {
                     val engineBadge = when (record.source) {
                         InterpretationSource.RULE_ENGINE -> "Reglas · ${record.latencyMs} ms"
-                        InterpretationSource.LOCAL_LLM -> "LLM Local · ${record.latencyMs} ms"
+                        InterpretationSource.LOCAL_LLM -> "IA Local · ${record.latencyMs} ms"
                     }
                     Text(
                         text = engineBadge,
@@ -223,6 +259,69 @@ private fun HistoryCard(record: CommandExecutionRecord) {
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onTeachClick) {
+                    Icon(
+                        imageVector = Icons.Rounded.School,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Enseñar acción correcta")
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun TeachCorrectionDialog(
+    originalUtterance: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var targetCommand by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Enseñar a VozAgent") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Cuando digas «$originalUtterance», ¿qué quieres que haga VozAgent?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                OutlinedTextField(
+                    value = targetCommand,
+                    onValueChange = { targetCommand = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Comando o acción deseada") },
+                    placeholder = { Text("Ej: abre WhatsApp y busca el chat Amorcito") },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                Text(
+                    text = "Se aprende de inmediato de forma local y también se guarda en tu dataset .jsonl para entrenar tu propio LoRA gratis.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(targetCommand) },
+                enabled = targetCommand.isNotBlank()
+            ) {
+                Text("Guardar aprendizaje")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar")
+            }
+        }
+    )
 }

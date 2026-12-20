@@ -17,11 +17,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,6 +34,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -49,8 +53,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.vozagent.app.data.llm.LocalLlmStatus
 import com.vozagent.app.data.speech.ModelStatus
 import com.vozagent.app.data.speech.VoskModelManager
+import com.vozagent.app.domain.memory.AdaptiveMemorySnapshot
 import com.vozagent.app.domain.model.SpeechEngineMode
 import com.vozagent.app.ui.InstalledAppItem
 import com.vozagent.app.ui.VozAgentUiState
@@ -64,6 +70,14 @@ fun SettingsScreen(
     onPrepareBundledModel: () -> Unit,
     onPickLocalModelZip: () -> Unit,
     onDeleteModel: () -> Unit,
+    onPickLocalLlmModel: () -> Unit,
+    onPickLoraAdapter: () -> Unit,
+    onDeleteLocalLlmModel: () -> Unit,
+    onDeleteLoraAdapter: () -> Unit,
+    onExportTrainingDataset: () -> Unit,
+    onDeleteLearnedAlias: (String) -> Unit,
+    onDeleteLearnedRoutine: (String) -> Unit,
+    onClearTrainingExamples: () -> Unit,
     onUpdateWakeWord: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleContinuousConversation: (Boolean) -> Unit,
@@ -84,6 +98,7 @@ fun SettingsScreen(
     val settings = uiState.settings
     var wakeWordInput by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showAppGuardDialog by remember { mutableStateOf(false) }
+    var showMemoryDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -393,7 +408,178 @@ fun SettingsScreen(
             }
         }
 
-        // 5. Feedback & Hybrid LLM Settings
+        // 5. 100% Offline Local LLM (MediaPipe GenAI + LoRA) Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Cerebro IA 100% Local (MediaPipe + LoRA)",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+
+                Text(
+                    text = "Carga gratis un modelo abierto en tu teléfono (.task como Gemma 3 1B o Gemma 2 2B) para razonar libremente sobre cualquier app sin internet ni API keys.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                SettingSwitchRow(
+                    title = "Activar razonamiento con IA local",
+                    subtitle = uiState.runtime.localLlmProviderName,
+                    checked = settings.localLlmFallbackEnabled,
+                    onCheckedChange = onToggleLlmFallback
+                )
+
+                when (val llm = uiState.localLlmStatus) {
+                    is LocalLlmStatus.Loading -> {
+                        Text(
+                            text = "${llm.stage} (${llm.progressPercent}%)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    is LocalLlmStatus.Ready -> {
+                        Text(
+                            text = "Listo en ${llm.backendLabel}: ${llm.modelName} (${llm.sizeMb} MB)" +
+                                (llm.loraAdapterName?.let { "\nLoRA activo: $it" } ?: ""),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = EmeraldPulse
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = onPickLoraAdapter,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(if (llm.loraAdapterName == null) "Cargar LoRA (.bin)" else "Cambiar LoRA")
+                            }
+                            if (llm.loraAdapterName != null) {
+                                OutlinedButton(
+                                    onClick = onDeleteLoraAdapter,
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Quitar LoRA")
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onPickLocalLlmModel,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Cambiar modelo")
+                            }
+                            OutlinedButton(
+                                onClick = onDeleteLocalLlmModel,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseError),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Borrar")
+                            }
+                        }
+                    }
+
+                    LocalLlmStatus.NotInstalled, is LocalLlmStatus.Error -> {
+                        if (llm is LocalLlmStatus.Error) {
+                            Text(
+                                text = llm.message,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = RoseError
+                            )
+                        }
+                        Button(
+                            onClick = onPickLocalLlmModel,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Importar modelo local (.task / .litertlm)")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Adaptive Learning & Free LoRA Training Dataset Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.School,
+                        contentDescription = null,
+                        tint = EmeraldPulse
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Aprendizaje y Entrenamiento con tu Uso",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+
+                Text(
+                    text = "VozAgent aprende tus alias y rutinas al instante (di «recuerda que amor corona es Amorcito» o corrige cualquier tarjeta en Comandos) y recolecta ejemplos privados (nunca de bancos) para entrenar tu propio LoRA gratis.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                val mem = uiState.adaptiveMemory
+                Text(
+                    text = "Alias aprendidos: ${mem.aliases.size} · Rutinas: ${mem.routines.size} · Ejemplos de entrenamiento: ${mem.trainingExamples.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { showMemoryDialog = true },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Ver lo aprendido")
+                    }
+                    FilledTonalButton(
+                        onClick = onExportTrainingDataset,
+                        enabled = mem.trainingExamples.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Exportar .jsonl")
+                    }
+                }
+            }
+        }
+
+        // 7. Feedback & Accessibility Settings
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -404,7 +590,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Respuesta, Acceso Rápido y Motor Híbrido",
+                    text = "Respuesta y Acceso Rápido",
                     style = MaterialTheme.typography.titleMedium
                 )
 
@@ -413,13 +599,6 @@ fun SettingsScreen(
                     subtitle = "VozAgent responde en voz alta con el motor TTS del dispositivo",
                     checked = settings.ttsFeedbackEnabled,
                     onCheckedChange = onToggleTts
-                )
-
-                SettingSwitchRow(
-                    title = "Respaldo con LLM on-device (Híbrido)",
-                    subtitle = uiState.runtime.localLlmProviderName,
-                    checked = settings.localLlmFallbackEnabled,
-                    onCheckedChange = onToggleLlmFallback
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -446,6 +625,16 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showMemoryDialog) {
+        AdaptiveMemoryDialog(
+            memory = uiState.adaptiveMemory,
+            onDeleteAlias = onDeleteLearnedAlias,
+            onDeleteRoutine = onDeleteLearnedRoutine,
+            onClearExamples = onClearTrainingExamples,
+            onDismiss = { showMemoryDialog = false }
+        )
     }
 
     if (showAppGuardDialog) {
@@ -621,4 +810,118 @@ private fun SettingSwitchRow(
         Spacer(modifier = Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+@Composable
+private fun AdaptiveMemoryDialog(
+    memory: AdaptiveMemorySnapshot,
+    onDeleteAlias: (String) -> Unit,
+    onDeleteRoutine: (String) -> Unit,
+    onClearExamples: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Aprendizaje local de VozAgent") },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    Text(
+                        text = "Alias aprendidos (${memory.aliases.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (memory.aliases.isEmpty()) {
+                    item {
+                        Text(
+                            text = "Ningún alias aún. Di «recuerda que amor corona es Amorcito».",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    items(memory.aliases, key = { "a_${it.spokenPhrase}_${it.packageName}" }) { alias ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "«${alias.spokenPhrase}» → ${alias.targetLabel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { onDeleteAlias(alias.spokenPhrase) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Borrar alias", tint = RoseError)
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Rutinas y correcciones (${memory.routines.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (memory.routines.isEmpty()) {
+                    item {
+                        Text(
+                            text = "Ninguna rutina aún. Di «cuando diga noticias haz buscar noticias en Google» o corrige una tarjeta en Comandos.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    items(memory.routines, key = { "r_${it.triggerPhrase}_${it.packageName}" }) { routine ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "«${routine.triggerPhrase}» → ${routine.targetCommand}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { onDeleteRoutine(routine.triggerPhrase) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Borrar rutina", tint = RoseError)
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Dataset LoRA: ${memory.trainingExamples.size} ejemplos",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (memory.trainingExamples.isNotEmpty()) {
+                            TextButton(onClick = onClearExamples) {
+                                Text("Limpiar dataset", color = RoseError)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cerrar")
+            }
+        }
+    )
 }

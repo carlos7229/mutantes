@@ -39,7 +39,10 @@ fun VozAgentApp(
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
-    onPickModelZip: () -> Unit
+    onPickModelZip: () -> Unit,
+    onPickLocalLlmModel: () -> Unit,
+    onPickLoraAdapter: () -> Unit,
+    onExportTrainingDataset: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -86,6 +89,7 @@ fun VozAgentApp(
             VozTab.COMMANDS -> CommandsScreen(
                 history = uiState.runtime.history,
                 onRunCommand = viewModel::executeManualCommand,
+                onTeachCorrection = viewModel::teachCorrection,
                 onClearHistory = viewModel::clearHistory,
                 modifier = Modifier.padding(innerPadding)
             )
@@ -95,6 +99,14 @@ fun VozAgentApp(
                 onPrepareBundledModel = viewModel::prepareBundledSpanishModel,
                 onPickLocalModelZip = onPickModelZip,
                 onDeleteModel = viewModel::deleteInstalledModel,
+                onPickLocalLlmModel = onPickLocalLlmModel,
+                onPickLoraAdapter = onPickLoraAdapter,
+                onDeleteLocalLlmModel = viewModel::deleteLocalLlmModel,
+                onDeleteLoraAdapter = viewModel::deleteLoraAdapter,
+                onExportTrainingDataset = onExportTrainingDataset,
+                onDeleteLearnedAlias = viewModel::deleteLearnedAlias,
+                onDeleteLearnedRoutine = viewModel::deleteLearnedRoutine,
+                onClearTrainingExamples = viewModel::clearTrainingExamples,
                 onUpdateWakeWord = viewModel::updateWakeWord,
                 onToggleWakeWord = viewModel::setWakeWordEnabled,
                 onToggleContinuousConversation = viewModel::setContinuousConversationEnabled,

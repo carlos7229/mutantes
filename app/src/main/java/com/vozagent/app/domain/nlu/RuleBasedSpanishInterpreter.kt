@@ -138,33 +138,68 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         val norm = SpanishTextNormalizer.normalize(raw)
         if (norm.isBlank()) return null
 
-        // 1. Natural Google / Chrome web search:
-        //    "google y busca noticias de mañana", "abre google y busca clima", "en google busca clima", "busca clima en google"
-        val webSearchPatterns = listOf(
-            Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(?:google|chrome)\s+(?:y\s+|para\s+)?(?:busca|buscar|investiga|consulta)\s+(.+)$"""),
-            Regex("""^en\s+(?:google|chrome|internet)\s+(?:busca|buscar|investiga)\s+(.+)$"""),
-            Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(?:google|chrome|internet)$""")
-        )
-        for (regex in webSearchPatterns) {
-            val match = regex.find(norm)
-            if (match != null) {
-                val query = match.groupValues[1].trim()
-                if (query.isNotBlank()) {
-                    return plan(AgentAction.WebSearch(query), "Buscar \"$query\" en Google", raw)
+        // 0. Voice teaching: "recuerda que amor corona es Amorcito" / "cuando diga noticias abre google y busca noticias"
+        matchVoiceTeaching(norm, raw)?.let { return it }
+
+        val hasMultiStepChaining = Regex(
+            """(?i)(?:[,;]|\b(?:despu[eé]s|luego|escribe|escribir|dicta|dictar|dale\s+a?\s*enviar|env[ií]alo|m[aá]ndalo)\b)"""
+        ).containsMatchIn(raw)
+
+        if (!hasMultiStepChaining) {
+            // 1. Natural Google / Chrome web search:
+            //    "google y busca noticias de mañana", "abre google y busca clima", "en google busca clima", "busca clima en google"
+            val webSearchPatterns = listOf(
+                Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(?:google|chrome)\s+(?:y\s+|para\s+)?(?:busca|buscar|investiga|consulta)\s+(.+)$"""),
+                Regex("""^en\s+(?:google|chrome|internet)\s+(?:busca|buscar|investiga)\s+(.+)$"""),
+                Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(?:google|chrome|internet)$""")
+            )
+            for (regex in webSearchPatterns) {
+                val match = regex.find(norm)
+                if (match != null) {
+                    val query = match.groupValues[1].trim()
+                    if (query.isNotBlank()) {
+                        return plan(AgentAction.WebSearch(query), "Buscar \"$query\" en Google", raw)
+                    }
                 }
             }
-        }
 
-        // 2. Natural in-app media search: "youtube y busca salsa", "busca salsa en youtube", "en spotify busca rock"
-        val appSearchPatterns = listOf(
-            Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(youtube|spotify|instagram|facebook|maps|mapas)\s+(?:y\s+|para\s+)?(?:busca|buscar|pon|reproduce)\s+(.+)$"""),
-            Regex("""^en\s+(youtube|spotify|instagram|facebook|maps|mapas)\s+(?:busca|buscar|pon|reproduce)\s+(.+)$""")
-        )
-        for (regex in appSearchPatterns) {
-            val match = regex.find(norm)
-            if (match != null) {
-                val appName = match.groupValues[1].trim()
-                val query = match.groupValues[2].trim()
+            // 2. Natural in-app search: "youtube y busca salsa", "busca del amor corona en whatsapp", "en spotify busca rock"
+            val appSearchPatterns = listOf(
+                Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(whatsapp|telegram|messenger|youtube|spotify|instagram|facebook|maps|mapas|gmail|contactos)\s+(?:y\s+|para\s+)?(?:busca|buscar|pon|reproduce)\s+(.+)$"""),
+                Regex("""^en\s+(whatsapp|telegram|messenger|youtube|spotify|instagram|facebook|maps|mapas|gmail|contactos)\s+(?:busca|buscar|pon|reproduce)\s+(.+)$""")
+            )
+            for (regex in appSearchPatterns) {
+                val match = regex.find(norm)
+                if (match != null) {
+                    val appName = match.groupValues[1].trim()
+                    val query = cleanInAppSearchQuery(match.groupValues[2])
+                    if (query.isNotBlank()) {
+                        val alreadyInApp = screenSnapshot?.packageName?.lowercase()?.contains(appName) == true
+                        val actions = if (alreadyInApp) {
+                            listOf(AgentAction.SearchInApp(query = query, openMatch = true))
+                        } else {
+                            listOf(
+                                AgentAction.OpenApp(appName),
+                                AgentAction.WaitForUi(2000L, "Esperando a que abra $appName"),
+                                AgentAction.SearchInApp(query = query, openMatch = true)
+                            )
+                        }
+                        return AgentActionPlan(
+                            actions = actions,
+                            source = InterpretationSource.RULE_ENGINE,
+                            confidence = 0.96f,
+                            summary = if (alreadyInApp) "Buscar \"$query\"" else "Abrir \"$appName\" → Buscar \"$query\"",
+                            rawUtterance = raw
+                        )
+                    }
+                }
+            }
+
+            val reverseAppSearch = Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(whatsapp|telegram|messenger|youtube|spotify|instagram|facebook|maps|mapas|gmail|contactos)$""")
+                .find(norm)
+            if (reverseAppSearch != null) {
+                val query = cleanInAppSearchQuery(reverseAppSearch.groupValues[1])
+                val appName = reverseAppSearch.groupValues[2].trim()
                 if (query.isNotBlank()) {
                     val alreadyInApp = screenSnapshot?.packageName?.lowercase()?.contains(appName) == true
                     val actions = if (alreadyInApp) {
@@ -184,32 +219,6 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
                         rawUtterance = raw
                     )
                 }
-            }
-        }
-
-        val reverseAppSearch = Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(youtube|spotify|instagram|facebook|maps|mapas|gmail|contactos)$""")
-            .find(norm)
-        if (reverseAppSearch != null) {
-            val query = reverseAppSearch.groupValues[1].trim()
-            val appName = reverseAppSearch.groupValues[2].trim()
-            if (query.isNotBlank()) {
-                val alreadyInApp = screenSnapshot?.packageName?.lowercase()?.contains(appName) == true
-                val actions = if (alreadyInApp) {
-                    listOf(AgentAction.SearchInApp(query = query, openMatch = true))
-                } else {
-                    listOf(
-                        AgentAction.OpenApp(appName),
-                        AgentAction.WaitForUi(2000L, "Esperando a que abra $appName"),
-                        AgentAction.SearchInApp(query = query, openMatch = true)
-                    )
-                }
-                return AgentActionPlan(
-                    actions = actions,
-                    source = InterpretationSource.RULE_ENGINE,
-                    confidence = 0.96f,
-                    summary = if (alreadyInApp) "Buscar \"$query\"" else "Abrir \"$appName\" → Buscar \"$query\"",
-                    rawUtterance = raw
-                )
             }
         }
 
@@ -303,10 +312,67 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         // 12. Open installed application
         matchOpenApp(norm, raw)?.let { return it }
 
-        // 13. Web search & Dialer
-        matchSearchOrDial(norm, raw)?.let { return it }
+        // 13. Web / in-app search & Dialer (context-aware: bare "busca X" searches active non-browser app!)
+        matchSearchOrDial(norm, raw, screenSnapshot)?.let { return it }
 
         return null
+    }
+
+    private fun matchVoiceTeaching(norm: String, raw: String): AgentActionPlan? {
+        // Routine teaching: "cuando diga noticias abre google y busca noticias de colombia"
+        val routineRegex = Regex(
+            """^(?:cuando\s+(?:yo\s+)?diga|aprende\s+que\s+cuando\s+diga|ensena\s+que\s+cuando\s+diga)\s+(.+?)\s+(?:haz|hacer|ejecuta|significa|quiero\s+que)\s+(.+)$"""
+        )
+        routineRegex.find(norm)?.let { match ->
+            val trigger = match.groupValues[1].trim()
+            val command = match.groupValues[2].trim()
+            if (trigger.length >= 2 && command.length >= 2) {
+                return plan(
+                    AgentAction.LearnRoutine(triggerPhrase = trigger, targetCommand = command),
+                    "Aprender rutina \"$trigger\" → \"$command\"",
+                    raw
+                )
+            }
+        }
+
+        // Alias teaching: "recuerda que amor corona es Amorcito" / "aprende que mi jefe es Carlos"
+        val aliasRegex = Regex(
+            """^(?:recuerda\s+que|aprende\s+que|guarda\s+que|alias)\s+(.+?)\s+(?:es|se\s+llama|significa)\s+(.+)$"""
+        )
+        aliasRegex.find(norm)?.let { match ->
+            val spoken = match.groupValues[1].trim().removeLeadingArticles()
+            val target = match.groupValues[2].trim()
+            if (spoken.length >= 2 && target.length >= 2) {
+                return plan(
+                    AgentAction.LearnAlias(spokenPhrase = spoken, targetLabel = target),
+                    "Recordar alias \"$spoken\" → \"$target\"",
+                    raw
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun cleanInAppSearchQuery(rawTarget: String): String {
+        var result = rawTarget.trim()
+        val extraPrefixes = listOf(
+            "el chat de ", "el chat ", "un chat de ", "un chat ",
+            "la conversacion de ", "la conversacion ", "al contacto ",
+            "el contacto ", "dicha ", "dicho ", "del ", "de la ", "de ", "al ", "a "
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            for (p in extraPrefixes) {
+                if (result.startsWith(p) && result.length > p.length + 1) {
+                    result = result.removePrefix(p).trim()
+                    changed = true
+                    break
+                }
+            }
+        }
+        return result.removeChatDescriptorFillers().removeLeadingArticles().trim()
     }
 
     private fun stripLeadingFillers(raw: String): String {
@@ -702,13 +768,44 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         return null
     }
 
-    private fun matchSearchOrDial(norm: String, raw: String): AgentActionPlan? {
-        val searchPrefixes = listOf("busca en internet ", "busca en google ", "busca ", "buscar ")
-        for (prefix in searchPrefixes) {
+    private fun matchSearchOrDial(
+        norm: String,
+        raw: String,
+        screenSnapshot: UiScreenSnapshot?
+    ): AgentActionPlan? {
+        val explicitWebPrefixes = listOf("busca en internet ", "busca en google ", "buscar en internet ", "buscar en google ")
+        for (prefix in explicitWebPrefixes) {
             if (norm.startsWith(prefix)) {
                 val query = extractOriginalPayload(raw, prefix.trim().split(" ").size)
                 if (query.isNotBlank()) {
-                    return plan(AgentAction.WebSearch(query), "Buscar \"$query\"", raw)
+                    return plan(AgentAction.WebSearch(query), "Buscar \"$query\" en Google", raw)
+                }
+            }
+        }
+
+        val genericSearchPrefixes = listOf("busca ", "buscar ")
+        for (prefix in genericSearchPrefixes) {
+            if (norm.startsWith(prefix)) {
+                val rawQuery = extractOriginalPayload(raw, prefix.trim().split(" ").size)
+                if (rawQuery.isNotBlank()) {
+                    val context = com.vozagent.app.domain.orchestrator.ScreenContextAnalyzer.analyze(screenSnapshot)
+                    val isExternalSearchableApp = screenSnapshot?.packageName != null &&
+                        context.category !in setOf(
+                            com.vozagent.app.domain.orchestrator.ScreenAppCategory.VOZ_AGENT,
+                            com.vozagent.app.domain.orchestrator.ScreenAppCategory.BROWSER_OR_SEARCH,
+                            com.vozagent.app.domain.orchestrator.ScreenAppCategory.LAUNCHER
+                        )
+                    return if (isExternalSearchableApp) {
+                        val cleanedTarget = cleanInAppSearchQuery(SpanishTextNormalizer.normalize(rawQuery))
+                            .ifBlank { rawQuery }
+                        plan(
+                            AgentAction.SearchInApp(query = cleanedTarget, openMatch = true),
+                            "Buscar \"$cleanedTarget\" en ${context.appDisplayName}",
+                            raw
+                        )
+                    } else {
+                        plan(AgentAction.WebSearch(rawQuery), "Buscar \"$rawQuery\" en Google", raw)
+                    }
                 }
             }
         }

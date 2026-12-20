@@ -530,7 +530,12 @@ object ScreenContextAnalyzer {
             lower == "com.android.settings" || lower.contains(".settings") ->
                 ScreenAppCategory.SETTINGS_OR_SYSTEM
 
-            lower.contains("launcher") || lower.contains("trebuchet") || lower.contains("nexuslauncher") ->
+            lower.contains("launcher") ||
+                lower.contains("trebuchet") ||
+                lower.contains("nexuslauncher") ||
+                lower.contains("flowerfree") ||
+                lower.contains("oplus.home") ||
+                lower.contains("coloros.home") ->
                 ScreenAppCategory.LAUNCHER
 
             else -> ScreenAppCategory.OTHER

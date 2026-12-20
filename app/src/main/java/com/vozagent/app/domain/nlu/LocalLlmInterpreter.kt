@@ -1,5 +1,6 @@
 package com.vozagent.app.domain.nlu
 
+import com.vozagent.app.domain.memory.AdaptiveMemoryRepository
 import com.vozagent.app.domain.model.AgentAction
 import com.vozagent.app.domain.model.AgentActionPlan
 import com.vozagent.app.domain.model.GlobalNavAction
@@ -7,13 +8,24 @@ import com.vozagent.app.domain.model.InterpretationSource
 import com.vozagent.app.domain.model.ScrollDirection
 import com.vozagent.app.domain.model.UiScreenSnapshot
 import com.vozagent.app.domain.model.VolumeDirection
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 
 /**
- * Plug-in contract for an on-device LLM runtime (e.g., MediaPipe LLM Inference with Gemma 2B/3,
- * llama.cpp JNI with Qwen2.5/Llama-3.2, or MLC-LLM).
- * Everything stays 100% local without cloud calls.
+ * Plug-in contract for a 100% local on-device LLM runtime (MediaPipe GenAI with Gemma/Qwen `.task`
+ * + optional custom LoRA adapter `.bin`). Everything stays strictly offline on the user's phone.
  */
 interface LlmInferenceProvider {
     val providerName: String
@@ -23,49 +35,33 @@ interface LlmInferenceProvider {
 }
 
 /**
- * Default placeholder provider shipped in the base APK so the binary stays lightweight
- * while keeping the hybrid architecture ready for an on-device GGUF/Task model.
+ * Fallback placeholder provider used in unit tests or when no local `.task` model is loaded.
  */
 class StubLocalLlmProvider : LlmInferenceProvider {
-    override val providerName: String = "LLM Local (no configurado — listo para MediaPipe/llama.cpp)"
+    override val providerName: String = "IA Local (sin modelo .task cargado — 100% offline)"
     override val isAvailable: Boolean = false
 
     override suspend fun generate(systemPrompt: String, userPrompt: String): Result<String> =
         Result.failure(
             IllegalStateException(
-                "No hay ningún modelo LLM on-device cargado. Integra MediaPipe LLM Inference o llama.cpp en LlmInferenceProvider."
+                "No hay ningún modelo LLM local cargado. Importa un modelo .task (Gemma/Qwen) en Ajustes."
             )
         )
 }
 
-@Serializable
-internal data class LlmActionDto(
-    val type: String,
-    val target: String? = null,
-    val text: String? = null,
-    val direction: String? = null,
-    val nav: String? = null,
-    val hour: Int? = null,
-    val minute: Int? = null,
-    val seconds: Int? = null,
-    val enabled: Boolean? = null,
-    val submit: Boolean = false,
-    val longClick: Boolean = false
-)
-
-@Serializable
-internal data class LlmPlanDto(
-    val summary: String = "Plan generado por LLM local",
-    val confidence: Float = 0.75f,
-    val actions: List<LlmActionDto> = emptyList()
-)
-
 /**
- * Builds compact prompts with the current Accessibility UI tree and parses strict JSON plans
- * returned by any on-device [LlmInferenceProvider].
+ * Builds rich, compact prompts combining:
+ * 1. Live Accessibility UI tree of the active app
+ * 2. Recent multi-turn conversation history
+ * 3. Top matching personal examples retrieved from [AdaptiveMemoryRepository] (Local Few-Shot RAG!)
+ *
+ * Parses strict JSON plans using R8-safe `Json.parseToJsonElement` (supports `ask_user` so the local
+ * LLM can question and converse freely across any app!).
  */
 class LocalLlmInterpreter(
     private val provider: LlmInferenceProvider,
+    private val adaptiveMemory: AdaptiveMemoryRepository? = null,
+    private val recentConversationProvider: () -> List<String> = { emptyList() },
     private val json: Json = Json { ignoreUnknownKeys = true; isLenient = true }
 ) : CommandInterpreter {
 
@@ -87,13 +83,36 @@ class LocalLlmInterpreter(
     }
 
     internal fun buildUserPrompt(utterance: String, snapshot: UiScreenSnapshot?): String = buildString {
-        appendLine("Comando del usuario: \"$utterance\"")
+        // 1. Inject top learned personal examples from Adaptive Memory (Local Few-Shot RAG)
+        val fewShots = adaptiveMemory?.retrieveFewShotExamples(
+            utterance = utterance,
+            packageName = snapshot?.packageName,
+            maxResults = 3
+        ).orEmpty()
+        if (fewShots.isNotEmpty()) {
+            appendLine("Ejemplos aprendidos del usuario (prioriza estos hábitos):")
+            fewShots.forEach { ex ->
+                appendLine("- En ${ex.appDisplayName}: \"${ex.userUtterance}\" -> ${ex.expectedPlanJson}")
+            }
+            appendLine()
+        }
+
+        // 2. Inject recent conversation memory for multi-turn freedom
+        val recentTurns = recentConversationProvider().takeLast(4)
+        if (recentTurns.isNotEmpty()) {
+            appendLine("Conversación reciente:")
+            recentTurns.forEach { appendLine("  $it") }
+            appendLine()
+        }
+
+        // 3. Current command + live visible screen
+        appendLine("Petición actual del usuario: \"$utterance\"")
         if (snapshot != null && snapshot.nodes.isNotEmpty()) {
             appendLine("App activa: ${snapshot.packageName ?: "desconocida"}")
             appendLine("Elementos visibles interactivos:")
             snapshot.nodes
                 .filter { it.displayLabel.isNotBlank() || it.isEditable }
-                .take(25)
+                .take(28)
                 .forEachIndexed { index, node ->
                     val flags = buildList {
                         if (node.isClickable) add("clickable")
@@ -110,15 +129,22 @@ class LocalLlmInterpreter(
 
     internal fun parsePlan(rawOutput: String, originalUtterance: String): AgentActionPlan? {
         val jsonBlock = extractJsonObject(rawOutput) ?: return null
-        val dto = runCatching { json.decodeFromString<LlmPlanDto>(jsonBlock) }.getOrNull() ?: return null
-        val mappedActions = dto.actions.mapNotNull(::mapAction)
+        val root = runCatching { json.parseToJsonElement(jsonBlock).jsonObject }.getOrNull() ?: return null
+
+        val summary = root["summary"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: "Acción interpretada por IA local"
+        val confidence = root["confidence"]?.jsonPrimitive?.floatOrNull?.coerceIn(0f, 1f) ?: 0.80f
+        val actionsArray = root["actions"] as? JsonArray ?: return null
+        val mappedActions = actionsArray.mapNotNull { elem ->
+            (elem as? JsonObject)?.let(::mapActionObject)
+        }
         if (mappedActions.isEmpty()) return null
 
         return AgentActionPlan(
             actions = mappedActions,
             source = InterpretationSource.LOCAL_LLM,
-            confidence = dto.confidence.coerceIn(0f, 1f),
-            summary = dto.summary.ifBlank { "Acción interpretada por LLM local" },
+            confidence = confidence,
+            summary = summary,
             rawUtterance = originalUtterance
         )
     }
@@ -131,60 +157,185 @@ class LocalLlmInterpreter(
         return trimmed.substring(start, end + 1)
     }
 
-    private fun mapAction(dto: LlmActionDto): AgentAction? = when (dto.type.lowercase()) {
-        "global_nav", "navigation" -> {
-            val nav = dto.nav?.uppercase()?.let { runCatching { GlobalNavAction.valueOf(it) }.getOrNull() }
-            nav?.let { AgentAction.GlobalNavigation(it) }
+    private fun mapActionObject(obj: JsonObject): AgentAction? {
+        val type = obj.str("type")?.lowercase() ?: return null
+        return when (type) {
+            "global_nav", "navigation" -> {
+                val nav = obj.str("nav")?.uppercase()?.let { runCatching { GlobalNavAction.valueOf(it) }.getOrNull() }
+                nav?.let { AgentAction.GlobalNavigation(it) }
+            }
+            "click", "tap" -> obj.str("target")?.let {
+                AgentAction.ClickElement(query = it, longClick = obj.bool("longClick") ?: false)
+            }
+            "type", "input" -> obj.str("text")?.let {
+                AgentAction.TypeText(text = it, submit = obj.bool("submit") ?: false)
+            }
+            "search_in_app" -> obj.str("target")?.let {
+                AgentAction.SearchInApp(query = it, openMatch = true)
+            }
+            "wait" -> AgentAction.WaitForUi(durationMs = (obj.int("seconds") ?: 1).coerceIn(1, 5) * 1000L)
+            "scroll", "swipe" -> {
+                val dir = obj.str("direction")?.uppercase()?.let { runCatching { ScrollDirection.valueOf(it) }.getOrNull() }
+                dir?.let { AgentAction.Scroll(it) }
+            }
+            "read_screen" -> AgentAction.ReadScreen
+            "open_app" -> obj.str("target")?.let { AgentAction.OpenApp(it) }
+            "volume" -> {
+                val dir = obj.str("direction")?.uppercase()?.let { runCatching { VolumeDirection.valueOf(it) }.getOrNull() }
+                dir?.let { AgentAction.AdjustVolume(it) }
+            }
+            "alarm" -> {
+                val hour = obj.int("hour")
+                if (hour != null && hour in 0..23) {
+                    AgentAction.SetAlarm(hour, (obj.int("minute") ?: 0).coerceIn(0, 59), obj.str("text"))
+                } else null
+            }
+            "timer" -> obj.int("seconds")?.takeIf { it > 0 }?.let { AgentAction.SetTimer(it, obj.str("text")) }
+            "flashlight" -> AgentAction.ToggleFlashlight(obj.bool("enabled"))
+            "web_search" -> obj.str("target")?.let { AgentAction.WebSearch(it) }
+            "dial" -> obj.str("target")?.let { AgentAction.DialNumber(it) }
+            "speak" -> obj.str("text")?.let { AgentAction.SpeakResponse(it) }
+            "ask_user", "clarify" -> {
+                val q = obj.str("question") ?: obj.str("text") ?: return null
+                val options = (obj["options"] as? JsonArray ?: obj["quickReplies"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+                    .orEmpty()
+                val proposed = (obj["proposedActions"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let(::mapActionObject) }
+                    .orEmpty()
+                AgentAction.AskUser(question = q, quickReplies = options, proposedActions = proposed)
+            }
+            else -> null
         }
-        "click", "tap" -> dto.target?.takeIf { it.isNotBlank() }?.let {
-            AgentAction.ClickElement(query = it, longClick = dto.longClick)
-        }
-        "type", "input" -> dto.text?.takeIf { it.isNotBlank() }?.let {
-            AgentAction.TypeText(text = it, submit = dto.submit)
-        }
-        "search_in_app" -> dto.target?.takeIf { it.isNotBlank() }?.let {
-            AgentAction.SearchInApp(query = it, openMatch = true)
-        }
-        "wait" -> AgentAction.WaitForUi(durationMs = (dto.seconds ?: 1).coerceIn(1, 5) * 1000L)
-        "scroll", "swipe" -> {
-            val dir = dto.direction?.uppercase()?.let { runCatching { ScrollDirection.valueOf(it) }.getOrNull() }
-            dir?.let { AgentAction.Scroll(it) }
-        }
-        "read_screen" -> AgentAction.ReadScreen
-        "open_app" -> dto.target?.takeIf { it.isNotBlank() }?.let { AgentAction.OpenApp(it) }
-        "volume" -> {
-            val dir = dto.direction?.uppercase()?.let { runCatching { VolumeDirection.valueOf(it) }.getOrNull() }
-            dir?.let { AgentAction.AdjustVolume(it) }
-        }
-        "alarm" -> if (dto.hour != null && dto.hour in 0..23) {
-            AgentAction.SetAlarm(dto.hour, (dto.minute ?: 0).coerceIn(0, 59), dto.text)
-        } else null
-        "timer" -> dto.seconds?.takeIf { it > 0 }?.let { AgentAction.SetTimer(it, dto.text) }
-        "flashlight" -> AgentAction.ToggleFlashlight(dto.enabled)
-        "web_search" -> dto.target?.takeIf { it.isNotBlank() }?.let { AgentAction.WebSearch(it) }
-        "dial" -> dto.target?.takeIf { it.isNotBlank() }?.let { AgentAction.DialNumber(it) }
-        "speak" -> dto.text?.takeIf { it.isNotBlank() }?.let { AgentAction.SpeakResponse(it) }
-        else -> null
     }
 
+    private fun JsonObject.str(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        (this[key] as? JsonPrimitive)?.booleanOrNull
+
+    private fun JsonObject.int(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.intOrNull
+
     companion object {
-        const val SYSTEM_PROMPT = """Eres VozAgent, un agente de control Android 100% local sin root.
-Convierte el comando en español y el árbol de pantalla en un JSON estricto sin texto adicional.
-Esquema:
+        const val SYSTEM_PROMPT = """Eres VozAgent, un agente de IA 100% local en Android (sin root).
+Analiza la pantalla actual, el historial reciente y la petición del usuario en español.
+Devuelve SOLO un JSON estricto sin texto adicional ni markdown:
 {"summary":"resumen breve","confidence":0.9,"actions":[{"type":"..."}]}
-Tipos válidos:
-- global_nav (nav: BACK|HOME|RECENTS|NOTIFICATIONS|QUICK_SETTINGS|SCREENSHOT|LOCK_SCREEN)
-- click (target: "texto visible", longClick: false)
-- type (text: "texto a escribir", submit: false)
-- scroll (direction: UP|DOWN|LEFT|RIGHT)
-- read_screen
+
+Acciones disponibles:
 - open_app (target: "nombre de app")
+- search_in_app (target: "texto a buscar en la app activa")
+- click (target: "texto exacto visible en pantalla", longClick: false)
+- type (text: "texto a escribir", submit: false)
+- wait (seconds: 1-3)
+- scroll (direction: UP|DOWN|LEFT|RIGHT)
+- global_nav (nav: BACK|HOME|RECENTS|NOTIFICATIONS|QUICK_SETTINGS|SCREENSHOT|LOCK_SCREEN)
+- read_screen
+- web_search (target: "consulta en Google")
 - volume (direction: UP|DOWN|MUTE|MAX)
-- alarm (hour: 0-23, minute: 0-59, text: "etiqueta opcional")
+- alarm (hour: 0-23, minute: 0-59, text: "opcional")
 - timer (seconds: entero > 0)
 - flashlight (enabled: true|false|null)
-- web_search (target: "consulta")
 - dial (target: "numero")
-- speak (text: "respuesta al usuario")"""
+- speak (text: "respuesta informativa")
+- ask_user (question: "pregunta natural basada en la pantalla", options: ["Opción 1","Opción 2","Cancelar"])
+
+Reglas críticas:
+1. Sé crítico con la pantalla actual: NO inventes mensajes ni toques cosas que no correspondan a la app abierta.
+2. Si hay ambigüedad, falta información o no estás seguro, usa ask_user con opciones útiles según lo que ves en pantalla.
+3. Si el usuario dice "busca X" estando dentro de una app (WhatsApp, YouTube, Spotify, Ajustes), usa search_in_app; usa web_search solo para Google/internet."""
+
+        /**
+         * Serializes any [AgentActionPlan] into the exact training JSON schema expected by [LocalLlmInterpreter],
+         * so real user actions and corrections build a ready-to-train LoRA dataset automatically.
+         */
+        fun serializePlanToJson(plan: AgentActionPlan): String = buildJsonObject {
+            put("summary", plan.summary)
+            put("confidence", plan.confidence)
+            put("actions", buildJsonArray {
+                plan.actions.forEach { action ->
+                    actionToJson(action)?.let { add(it) }
+                }
+            })
+        }.toString()
+
+        private fun actionToJson(action: AgentAction): JsonObject? = when (action) {
+            is AgentAction.OpenApp -> buildJsonObject {
+                put("type", "open_app")
+                put("target", action.appQuery)
+            }
+            is AgentAction.SearchInApp -> buildJsonObject {
+                put("type", "search_in_app")
+                put("target", action.query)
+            }
+            is AgentAction.ClickElement -> buildJsonObject {
+                put("type", "click")
+                put("target", action.query)
+                if (action.longClick) put("longClick", true)
+            }
+            is AgentAction.SelectDisambiguatedOption -> buildJsonObject {
+                put("type", "click")
+                put("target", action.targetLabel)
+            }
+            is AgentAction.TypeText -> buildJsonObject {
+                put("type", "type")
+                put("text", action.text)
+                if (action.submit) put("submit", true)
+            }
+            is AgentAction.WaitForUi -> buildJsonObject {
+                put("type", "wait")
+                put("seconds", (action.durationMs / 1000L).coerceIn(1L, 5L).toInt())
+            }
+            is AgentAction.Scroll -> buildJsonObject {
+                put("type", "scroll")
+                put("direction", action.direction.name)
+            }
+            is AgentAction.GlobalNavigation -> buildJsonObject {
+                put("type", "global_nav")
+                put("nav", action.action.name)
+            }
+            AgentAction.ReadScreen -> buildJsonObject { put("type", "read_screen") }
+            is AgentAction.WebSearch -> buildJsonObject {
+                put("type", "web_search")
+                put("target", action.query)
+            }
+            is AgentAction.AdjustVolume -> buildJsonObject {
+                put("type", "volume")
+                put("direction", action.direction.name)
+            }
+            is AgentAction.SetAlarm -> buildJsonObject {
+                put("type", "alarm")
+                put("hour", action.hour)
+                put("minute", action.minute)
+                action.label?.let { put("text", it) }
+            }
+            is AgentAction.SetTimer -> buildJsonObject {
+                put("type", "timer")
+                put("seconds", action.seconds)
+                action.label?.let { put("text", it) }
+            }
+            is AgentAction.ToggleFlashlight -> buildJsonObject {
+                put("type", "flashlight")
+                action.enabled?.let { put("enabled", it) }
+            }
+            is AgentAction.DialNumber -> buildJsonObject {
+                put("type", "dial")
+                put("target", action.query)
+            }
+            is AgentAction.SpeakResponse -> buildJsonObject {
+                put("type", "speak")
+                put("text", action.message)
+            }
+            is AgentAction.AskUser -> buildJsonObject {
+                put("type", "ask_user")
+                put("question", action.question)
+                if (action.quickReplies.isNotEmpty()) {
+                    put("options", buildJsonArray { action.quickReplies.forEach { add(JsonPrimitive(it)) } })
+                }
+            }
+            else -> null
+        }
     }
 }

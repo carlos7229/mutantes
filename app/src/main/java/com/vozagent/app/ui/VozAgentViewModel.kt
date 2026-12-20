@@ -10,8 +10,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.vozagent.app.data.llm.LocalLlmStatus
 import com.vozagent.app.data.speech.ModelStatus
 import com.vozagent.app.di.AppContainer
+import com.vozagent.app.domain.memory.AdaptiveMemorySnapshot
 import com.vozagent.app.domain.model.AgentRuntimeSnapshot
 import com.vozagent.app.domain.model.AgentSettings
 import com.vozagent.app.service.VozListeningService
@@ -39,6 +41,8 @@ data class VozAgentUiState(
     val runtime: AgentRuntimeSnapshot = AgentRuntimeSnapshot(),
     val settings: AgentSettings = AgentSettings(),
     val modelStatus: ModelStatus = ModelStatus.NotInstalled,
+    val localLlmStatus: LocalLlmStatus = LocalLlmStatus.NotInstalled,
+    val adaptiveMemory: AdaptiveMemorySnapshot = AdaptiveMemorySnapshot(),
     val hasBundledModel: Boolean = false,
     val readiness: SystemReadiness = SystemReadiness(),
     val installedApps: List<InstalledAppItem> = emptyList(),
@@ -70,12 +74,22 @@ class VozAgentViewModel(
         )
     }
 
+    private val aiStateFlow = combine(
+        container.mediaPipeLlmProvider.status,
+        container.adaptiveMemoryRepository.snapshot
+    ) { llmStatus, memory ->
+        llmStatus to memory
+    }
+
     val uiState: StateFlow<VozAgentUiState> = combine(
         baseStateFlow,
+        aiStateFlow,
         installedAppsFlow,
         transientMessageFlow
-    ) { base, apps, message ->
+    ) { base, (llmStatus, memory), apps, message ->
         base.copy(
+            localLlmStatus = llmStatus,
+            adaptiveMemory = memory,
             installedApps = apps,
             transientMessage = message
         )
@@ -84,6 +98,8 @@ class VozAgentViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = VozAgentUiState(
             modelStatus = container.modelManager.status.value,
+            localLlmStatus = container.mediaPipeLlmProvider.status.value,
+            adaptiveMemory = container.adaptiveMemoryRepository.snapshot.value,
             hasBundledModel = hasBundled,
             readiness = readSystemReadiness()
         )
@@ -99,6 +115,7 @@ class VozAgentViewModel(
     fun refreshSystemStatus() {
         readinessFlow.value = readSystemReadiness()
         container.modelManager.refreshStatus()
+        container.orchestrator.refreshLlmProviderStatus()
     }
 
     fun clearTransientMessage() {
@@ -136,6 +153,85 @@ class VozAgentViewModel(
         viewModelScope.launch {
             val result = container.orchestrator.submitTextCommand(commandText)
             transientMessageFlow.value = result.spokenFeedback
+        }
+    }
+
+    fun teachCorrection(originalUtterance: String, correctedCommand: String) {
+        viewModelScope.launch {
+            val feedback = container.orchestrator.teachCorrection(originalUtterance, correctedCommand)
+            transientMessageFlow.value = feedback
+        }
+    }
+
+    fun importLocalLlmModel(uri: Uri) {
+        viewModelScope.launch {
+            val result = container.mediaPipeLlmProvider.importModelFromUri(uri)
+            container.orchestrator.refreshLlmProviderStatus()
+            transientMessageFlow.value = if (result.isSuccess) {
+                "Modelo LLM local cargado y listo 100% offline."
+            } else {
+                result.exceptionOrNull()?.message ?: "No se pudo cargar el modelo local (.task)."
+            }
+        }
+    }
+
+    fun importLoraAdapter(uri: Uri) {
+        viewModelScope.launch {
+            val result = container.mediaPipeLlmProvider.importLoraFromUri(uri)
+            container.orchestrator.refreshLlmProviderStatus()
+            transientMessageFlow.value = if (result.isSuccess) {
+                "Adaptador LoRA personalizado aplicado al LLM local."
+            } else {
+                result.exceptionOrNull()?.message ?: "No se pudo cargar el adaptador LoRA."
+            }
+        }
+    }
+
+    fun deleteLocalLlmModel() {
+        viewModelScope.launch {
+            container.mediaPipeLlmProvider.deleteLocalModel()
+            container.orchestrator.refreshLlmProviderStatus()
+            transientMessageFlow.value = "Modelo LLM local eliminado."
+        }
+    }
+
+    fun deleteLoraAdapter() {
+        viewModelScope.launch {
+            container.mediaPipeLlmProvider.deleteLoraAdapter()
+            container.orchestrator.refreshLlmProviderStatus()
+            transientMessageFlow.value = "Adaptador LoRA eliminado."
+        }
+    }
+
+    fun exportTrainingDataset(uri: Uri) {
+        viewModelScope.launch {
+            val result = container.adaptiveMemoryRepository.exportDatasetToUri(uri)
+            transientMessageFlow.value = if (result.isSuccess) {
+                "Dataset exportado con ${result.getOrNull() ?: 0} ejemplos (.jsonl) listo para entrenar LoRA gratis."
+            } else {
+                result.exceptionOrNull()?.message ?: "No se pudo exportar el dataset."
+            }
+        }
+    }
+
+    fun deleteLearnedAlias(spokenPhrase: String) {
+        viewModelScope.launch {
+            container.adaptiveMemoryRepository.deleteAlias(spokenPhrase)
+            transientMessageFlow.value = "Alias «$spokenPhrase» eliminado."
+        }
+    }
+
+    fun deleteLearnedRoutine(triggerPhrase: String) {
+        viewModelScope.launch {
+            container.adaptiveMemoryRepository.deleteRoutine(triggerPhrase)
+            transientMessageFlow.value = "Rutina «$triggerPhrase» eliminada."
+        }
+    }
+
+    fun clearTrainingExamples() {
+        viewModelScope.launch {
+            container.adaptiveMemoryRepository.clearTrainingExamples()
+            transientMessageFlow.value = "Ejemplos de entrenamiento borrados."
         }
     }
 

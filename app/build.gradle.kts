@@ -13,8 +13,8 @@ android {
         applicationId = "com.vozagent.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.6.0-offline"
+        versionCode = 11
+        versionName = "2.0.0-offline"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -118,6 +118,9 @@ dependencies {
 
     // 100% offline speech recognition (Vosk + JNA)
     implementation(libs.vosk.android)
+
+    // 100% offline on-device LLM inference + custom LoRA adapter support (Gemma / Qwen .task)
+    implementation(libs.mediapipe.tasks.genai)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

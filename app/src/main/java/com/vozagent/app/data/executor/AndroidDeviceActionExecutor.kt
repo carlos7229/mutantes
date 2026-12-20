@@ -68,7 +68,10 @@ class AndroidDeviceActionExecutor(
         AgentAction.StopAgent,
         AgentAction.RepeatLast,
         AgentAction.ShowHelp,
-        is AgentAction.SpeakResponse -> ActionExecutionResult(true, "Listo.")
+        is AgentAction.SpeakResponse,
+        is AgentAction.AskUser,
+        is AgentAction.LearnAlias,
+        is AgentAction.LearnRoutine -> ActionExecutionResult(true, "Listo.")
     }
 
     private suspend fun waitForUiTransition(maxDurationMs: Long): ActionExecutionResult {
