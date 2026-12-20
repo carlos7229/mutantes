@@ -1,0 +1,87 @@
+package com.vozagent.app.domain.nlu
+
+import com.vozagent.app.domain.model.AgentAction
+import com.vozagent.app.domain.model.GlobalNavAction
+import com.vozagent.app.domain.model.InterpretationSource
+import com.vozagent.app.domain.model.ScrollDirection
+import com.vozagent.app.domain.model.VolumeDirection
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class RuleBasedSpanishInterpreterTest {
+
+    private val interpreter = RuleBasedSpanishInterpreter()
+
+    @Test
+    fun `interprets global navigation commands`() = runTest {
+        val back = interpreter.interpret("volver")
+        assertEquals(listOf(AgentAction.GlobalNavigation(GlobalNavAction.BACK)), back?.actions)
+        assertEquals(InterpretationSource.RULE_ENGINE, back?.source)
+
+        val shot = interpreter.interpret("toma una captura")
+        assertEquals(listOf(AgentAction.GlobalNavigation(GlobalNavAction.SCREENSHOT)), shot?.actions)
+    }
+
+    @Test
+    fun `interprets UI tap stripping Spanish articles and long press`() = runTest {
+        val click = interpreter.interpret("Toca el botón Enviar")
+        assertEquals(listOf(AgentAction.ClickElement("enviar", longClick = false)), click?.actions)
+
+        val longClick = interpreter.interpret("mantén presionado mensaje")
+        assertEquals(listOf(AgentAction.ClickElement("mensaje", longClick = true)), longClick?.actions)
+    }
+
+    @Test
+    fun `interprets text dictation preserving original capitalization`() = runTest {
+        val type = interpreter.interpret("escribe Hola Carlos desde VozAgent")
+        assertEquals(
+            listOf(AgentAction.TypeText("Hola Carlos desde VozAgent", submit = false)),
+            type?.actions
+        )
+
+        val typeAndSend = interpreter.interpret("escribe y envía Ya voy en camino")
+        assertEquals(
+            listOf(AgentAction.TypeText("Ya voy en camino", submit = true)),
+            typeAndSend?.actions
+        )
+    }
+
+    @Test
+    fun `interprets Spanish alarms and timers with spoken numbers`() = runTest {
+        val alarm = interpreter.interpret("pon una alarma a las siete y media de la tarde")
+        assertNotNull(alarm)
+        assertEquals(listOf(AgentAction.SetAlarm(hour = 19, minute = 30, label = null)), alarm?.actions)
+
+        val timer = interpreter.interpret("temporizador de cinco minutos")
+        assertEquals(listOf(AgentAction.SetTimer(seconds = 300, label = null)), timer?.actions)
+    }
+
+    @Test
+    fun `interprets app launch, scroll, volume, and flashlight`() = runTest {
+        assertEquals(
+            listOf(AgentAction.OpenApp("whatsapp")),
+            interpreter.interpret("abre la app WhatsApp")?.actions
+        )
+        assertEquals(
+            listOf(AgentAction.Scroll(ScrollDirection.DOWN)),
+            interpreter.interpret("desliza hacia abajo")?.actions
+        )
+        assertEquals(
+            listOf(AgentAction.AdjustVolume(VolumeDirection.UP)),
+            interpreter.interpret("sube el volumen")?.actions
+        )
+        assertEquals(
+            listOf(AgentAction.ToggleFlashlight(true)),
+            interpreter.interpret("enciende la linterna")?.actions
+        )
+    }
+
+    @Test
+    fun `returns null for complex natural language intended for LLM fallback`() = runTest {
+        val result = interpreter.interpret("resuélveme el mensaje que me mandó mamá y dile que llego luego")
+        assertNull(result)
+    }
+}

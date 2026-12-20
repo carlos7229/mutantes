@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Voice microphone + acoustic wave motif -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M54,28c-5.52,0 -10,4.48 -10,10v16c0,5.52 4.48,10 10,10s10,-4.48 10,-10V38C64,32.48 59.52,28 54,28z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E0F2FE"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M36,52c0,9.94 8.06,18 18,18s18,-8.06 18,-18" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E0F2FE"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M54,70v10M44,80h20" />
+</vector>

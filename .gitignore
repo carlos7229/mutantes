@@ -1,33 +1,26 @@
-HELP.md
-target/
-!.mvn/wrapper/maven-wrapper.jar
-!**/src/main/**/target/
-!**/src/test/**/target/
-
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-
-### IntelliJ IDEA ###
-.idea
-*.iws
-*.iml
-*.ipr
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
+# Gradle & Kotlin
+.gradle/
+.kotlin/
 build/
-!**/src/main/**/build/
-!**/src/test/**/build/
+**/build/
+local.properties
 
-### VS Code ###
-.vscode/
+# Android Studio / IntelliJ
+.idea/
+*.iml
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Keystores & secrets
+*.jks
+*.keystore
+
+# Local downloaded Vosk models (never commit large binary models)
+app/src/main/assets/models/vosk-model-*/
+*.zip
+
+# OS
+.DS_Store
+Thumbs.db

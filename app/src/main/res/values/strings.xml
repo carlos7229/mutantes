@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VozAgent</string>
+    <string name="accessibility_service_label">VozAgent — Control por Voz Local</string>
+    <string name="accessibility_service_description">Permite a VozAgent leer elementos en pantalla, tocar botones, escribir texto dictado y ejecutar navegación global sin acceso root, procesando todo localmente en tu dispositivo.</string>
+    <string name="notification_channel_name">Escucha de Voz Local</string>
+    <string name="notification_channel_description">Mantiene activo el motor local Vosk para escuchar comandos de voz sin conexión.</string>
+</resources>

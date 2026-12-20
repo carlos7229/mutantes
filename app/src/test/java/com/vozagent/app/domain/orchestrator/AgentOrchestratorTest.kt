@@ -1,0 +1,153 @@
+package com.vozagent.app.domain.orchestrator
+
+import com.vozagent.app.domain.engine.SpeechRecognitionEngine
+import com.vozagent.app.domain.executor.AccessibilityGateway
+import com.vozagent.app.domain.executor.DeviceActionExecutor
+import com.vozagent.app.domain.executor.TtsGateway
+import com.vozagent.app.domain.model.ActionExecutionResult
+import com.vozagent.app.domain.model.AgentAction
+import com.vozagent.app.domain.model.AgentSettings
+import com.vozagent.app.domain.model.AgentState
+import com.vozagent.app.domain.model.GlobalNavAction
+import com.vozagent.app.domain.model.ScrollDirection
+import com.vozagent.app.domain.model.SpeechEvent
+import com.vozagent.app.domain.model.UiScreenSnapshot
+import com.vozagent.app.domain.nlu.RuleBasedSpanishInterpreter
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AgentOrchestratorTest {
+
+    private class FakeSpeechEngine : SpeechRecognitionEngine {
+        override val engineName = "FakeVosk"
+        override val isModelLoaded = MutableStateFlow(false)
+        override val isListening = MutableStateFlow(false)
+        private val _events = MutableSharedFlow<SpeechEvent>(extraBufferCapacity = 16)
+        override val events: Flow<SpeechEvent> = _events
+
+        override suspend fun loadModel(modelDirectory: File): Result<Unit> {
+            isModelLoaded.value = true
+            return Result.success(Unit)
+        }
+
+        override suspend fun startListening(): Result<Unit> {
+            isListening.value = true
+            return Result.success(Unit)
+        }
+
+        override suspend fun stopListening() {
+            isListening.value = false
+        }
+
+        override fun release() = Unit
+
+        suspend fun emit(event: SpeechEvent) {
+            _events.emit(event)
+        }
+    }
+
+    private class FakeAccessibilityGateway : AccessibilityGateway {
+        override val isConnected: StateFlow<Boolean> = MutableStateFlow(true)
+        override fun captureScreenSnapshot(): UiScreenSnapshot = UiScreenSnapshot(packageName = "com.test")
+        override fun performGlobalNavigation(action: GlobalNavAction) = ActionExecutionResult(true, "OK")
+        override fun clickElementByQuery(query: String, longClick: Boolean) = ActionExecutionResult(true, "OK")
+        override fun typeTextInFocusedField(text: String, submit: Boolean) = ActionExecutionResult(true, "OK")
+        override fun performScroll(direction: ScrollDirection) = ActionExecutionResult(true, "OK")
+        override fun readScreenSummary() = ActionExecutionResult(true, "Pantalla de prueba")
+    }
+
+    private class RecordingExecutor : DeviceActionExecutor {
+        val executed = mutableListOf<AgentAction>()
+        override suspend fun execute(action: AgentAction): ActionExecutionResult {
+            executed.add(action)
+            return ActionExecutionResult(true, "Ejecutado $action")
+        }
+    }
+
+    private class RecordingTts : TtsGateway {
+        val spoken = mutableListOf<String>()
+        override fun speak(message: String) {
+            spoken.add(message)
+        }
+        override fun stop() = Unit
+        override fun shutdown() = Unit
+    }
+
+    @Test
+    fun `processes wake word with inline command, executes action, speaks feedback, and records history`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val engine = FakeSpeechEngine()
+            val executor = RecordingExecutor()
+            val tts = RecordingTts()
+            val settings = MutableStateFlow(AgentSettings(wakeWord = "oye agente", wakeWordEnabled = true))
+
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = engine,
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = executor,
+                accessibilityGateway = FakeAccessibilityGateway(),
+                ttsGateway = tts,
+                settingsFlow = settings
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            advanceUntilIdle()
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+
+            // Ignore speech without wake word
+            engine.emit(SpeechEvent.FinalResult("conversacion normal de fondo"))
+            advanceUntilIdle()
+            assertTrue(executor.executed.isEmpty())
+
+            // Trigger wake word + inline command
+            engine.emit(SpeechEvent.FinalResult("oye agente abre whatsapp"))
+            advanceUntilIdle()
+
+            assertEquals(listOf(AgentAction.OpenApp("whatsapp")), executor.executed)
+            assertEquals(1, orchestrator.runtime.value.history.size)
+            assertTrue(orchestrator.runtime.value.history.first().success)
+            assertTrue(tts.spoken.isNotEmpty())
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+        }
+
+    @Test
+    fun `submitTextCommand executes directly and supports repeat last`() = runTest {
+        val executor = RecordingExecutor()
+        val orchestrator = AgentOrchestrator(
+            scope = backgroundScope,
+            speechEngine = FakeSpeechEngine(),
+            interpreter = RuleBasedSpanishInterpreter(),
+            executor = executor,
+            accessibilityGateway = FakeAccessibilityGateway(),
+            ttsGateway = RecordingTts(),
+            settingsFlow = MutableStateFlow(AgentSettings(ttsFeedbackEnabled = false))
+        )
+
+        val res1 = orchestrator.submitTextCommand("baja")
+        assertTrue(res1.success)
+
+        val res2 = orchestrator.submitTextCommand("repite")
+        assertTrue(res2.success)
+
+        assertEquals(
+            listOf(
+                AgentAction.Scroll(ScrollDirection.DOWN),
+                AgentAction.Scroll(ScrollDirection.DOWN)
+            ),
+            executor.executed
+        )
+        assertEquals(2, orchestrator.runtime.value.history.size)
+    }
+}

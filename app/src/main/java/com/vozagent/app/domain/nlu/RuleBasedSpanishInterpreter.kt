@@ -1,0 +1,393 @@
+package com.vozagent.app.domain.nlu
+
+import com.vozagent.app.domain.model.AgentAction
+import com.vozagent.app.domain.model.AgentActionPlan
+import com.vozagent.app.domain.model.GlobalNavAction
+import com.vozagent.app.domain.model.InterpretationSource
+import com.vozagent.app.domain.model.ScrollDirection
+import com.vozagent.app.domain.model.UiScreenSnapshot
+import com.vozagent.app.domain.model.VolumeDirection
+
+/**
+ * Ultra-fast (<5ms) deterministic Spanish NLU engine.
+ * Acts as the primary fast-path in VozAgent's hybrid architecture so common device commands
+ * execute immediately with zero LLM latency or battery overhead.
+ */
+class RuleBasedSpanishInterpreter : CommandInterpreter {
+
+    private val alarmRegex = Regex(
+        """^(?:pon|poner|crea|crear|configura|configurar|programa|programar)?\s*(?:una\s+)?alarma\s+(?:a\s+las?|para\s+las?)\s+([a-z0-9:\s]+?)(?:\s+(?:de\s+la\s+)?(manana|mañana|tarde|noche|am|pm))?(?:\s+(?:con\s+etiqueta|llamada|para)\s+(.+))?$"""
+    )
+
+    private val timerRegex = Regex(
+        """^(?:pon|poner|inicia|iniciar|crea|crear)?\s*(?:un\s+)?(?:temporizador|cuenta\s+regresiva|cronometro)\s+(?:de|por)\s+([a-z0-9\s]+?)\s*(segundos?|minutos?|horas?)(?:\s+(?:para|llamado)\s+(.+))?$"""
+    )
+
+    override suspend fun interpret(
+        utterance: String,
+        screenSnapshot: UiScreenSnapshot?
+    ): AgentActionPlan? {
+        val raw = utterance.trim()
+        val norm = SpanishTextNormalizer.normalize(raw)
+        if (norm.isBlank()) return null
+
+        // 1. Agent meta-commands
+        matchAgentControl(norm, raw)?.let { return it }
+
+        // 2. Global navigation (AccessibilityService global actions)
+        matchGlobalNavigation(norm, raw)?.let { return it }
+
+        // 3. Scroll & swipe gestures
+        matchScroll(norm, raw)?.let { return it }
+
+        // 4. Screen reading
+        if (norm in setOf(
+                "lee la pantalla", "leer pantalla", "leer la pantalla",
+                "que hay en pantalla", "que hay en la pantalla",
+                "describe la pantalla", "describir pantalla"
+            )
+        ) {
+            return plan(AgentAction.ReadScreen, "Leer elementos en pantalla", raw)
+        }
+
+        // 5. Volume control
+        matchVolume(norm, raw)?.let { return it }
+
+        // 6. Flashlight
+        matchFlashlight(norm, raw)?.let { return it }
+
+        // 7. Alarm & Timer
+        matchAlarm(norm, raw)?.let { return it }
+        matchTimer(norm, raw)?.let { return it }
+
+        // 8. Type / dictate text into focused input (preserve original capitalization from raw)
+        matchTypeText(norm, raw)?.let { return it }
+
+        // 9. Click / tap / long-press UI elements by label
+        matchClickElement(norm, raw)?.let { return it }
+
+        // 10. Open installed application
+        matchOpenApp(norm, raw)?.let { return it }
+
+        // 11. Web search & Dialer
+        matchSearchOrDial(norm, raw)?.let { return it }
+
+        return null
+    }
+
+    private fun matchAgentControl(norm: String, raw: String): AgentActionPlan? = when (norm) {
+        "pausa", "pausar", "pausa escucha", "deja de escuchar", "silencio agente" ->
+            plan(AgentAction.PauseListening, "Pausar escucha", raw)
+
+        "detente", "detener", "apagate", "cerrar agente", "detener agente" ->
+            plan(AgentAction.StopAgent, "Detener VozAgent", raw)
+
+        "repite", "repetir", "repite el ultimo comando", "ultimo comando" ->
+            plan(AgentAction.RepeatLast, "Repetir último comando", raw)
+
+        "ayuda", "comandos", "que puedes hacer", "lista de comandos" ->
+            plan(AgentAction.ShowHelp, "Mostrar comandos disponibles", raw)
+
+        else -> null
+    }
+
+    private fun matchGlobalNavigation(norm: String, raw: String): AgentActionPlan? = when {
+        norm in setOf("atras", "volver", "regresa", "regresar", "ir atras", "ve atras") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.BACK), "Navegar atrás", raw)
+
+        norm in setOf("inicio", "home", "pantalla de inicio", "pantalla principal", "ir a inicio", "ve al inicio") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.HOME), "Ir al inicio", raw)
+
+        norm in setOf("recientes", "apps recientes", "aplicaciones recientes", "multitarea", "abrir recientes") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.RECENTS), "Abrir apps recientes", raw)
+
+        norm in setOf("notificaciones", "abrir notificaciones", "baja notificaciones", "ver notificaciones", "panel de notificaciones") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.NOTIFICATIONS), "Abrir notificaciones", raw)
+
+        norm in setOf("ajustes rapidos", "configuracion rapida", "panel rapido", "abre ajustes rapidos") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.QUICK_SETTINGS), "Abrir ajustes rápidos", raw)
+
+        norm in setOf("captura", "captura de pantalla", "toma una captura", "tomar captura", "hacer captura", "screenshot") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.SCREENSHOT), "Tomar captura de pantalla", raw)
+
+        norm in setOf("bloquea", "bloquear", "bloquea la pantalla", "bloquear pantalla", "apaga la pantalla") ->
+            plan(AgentAction.GlobalNavigation(GlobalNavAction.LOCK_SCREEN), "Bloquear pantalla", raw)
+
+        else -> null
+    }
+
+    private fun matchScroll(norm: String, raw: String): AgentActionPlan? = when {
+        norm in setOf("baja", "bajar", "scroll abajo", "desliza abajo", "desliza hacia abajo", "desplaza abajo", "mas abajo") ->
+            plan(AgentAction.Scroll(ScrollDirection.DOWN), "Desplazar hacia abajo", raw)
+
+        norm in setOf("sube", "subir", "scroll arriba", "desliza arriba", "desliza hacia arriba", "desplaza arriba", "mas arriba") ->
+            plan(AgentAction.Scroll(ScrollDirection.UP), "Desplazar hacia arriba", raw)
+
+        norm in setOf("desliza a la izquierda", "desliza izquierda", "izquierda", "siguiente pagina") ->
+            plan(AgentAction.Scroll(ScrollDirection.LEFT), "Deslizar a la izquierda", raw)
+
+        norm in setOf("desliza a la derecha", "desliza derecha", "derecha", "pagina anterior") ->
+            plan(AgentAction.Scroll(ScrollDirection.RIGHT), "Deslizar a la derecha", raw)
+
+        else -> null
+    }
+
+    private fun matchVolume(norm: String, raw: String): AgentActionPlan? = when {
+        norm in setOf("sube el volumen", "subir volumen", "mas volumen", "sube volumen", "aumenta el volumen") ->
+            plan(AgentAction.AdjustVolume(VolumeDirection.UP), "Subir volumen", raw)
+
+        norm in setOf("baja el volumen", "bajar volumen", "menos volumen", "baja volumen", "disminuye el volumen") ->
+            plan(AgentAction.AdjustVolume(VolumeDirection.DOWN), "Bajar volumen", raw)
+
+        norm in setOf("silencia", "silenciar", "silencia el volumen", "pon en silencio", "modo silencio", "quitar volumen") ->
+            plan(AgentAction.AdjustVolume(VolumeDirection.MUTE), "Silenciar volumen", raw)
+
+        norm in setOf("volumen maximo", "volumen al maximo", "todo el volumen") ->
+            plan(AgentAction.AdjustVolume(VolumeDirection.MAX), "Volumen al máximo", raw)
+
+        else -> null
+    }
+
+    private fun matchFlashlight(norm: String, raw: String): AgentActionPlan? = when {
+        norm in setOf("enciende la linterna", "encender linterna", "prende la linterna", "activar linterna", "activa la linterna") ->
+            plan(AgentAction.ToggleFlashlight(true), "Encender linterna", raw)
+
+        norm in setOf("apaga la linterna", "apagar linterna", "desactiva la linterna", "desactivar linterna") ->
+            plan(AgentAction.ToggleFlashlight(false), "Apagar linterna", raw)
+
+        norm in setOf("linterna", "alternar linterna", "cambia la linterna") ->
+            plan(AgentAction.ToggleFlashlight(null), "Alternar linterna", raw)
+
+        else -> null
+    }
+
+    private fun matchAlarm(norm: String, raw: String): AgentActionPlan? {
+        val match = alarmRegex.find(norm) ?: return null
+        val timeText = match.groupValues[1].trim()
+        val period = match.groupValues[2].trim()
+        val label = match.groupValues[3].trim().takeIf { it.isNotBlank() }
+
+        val parsed = parseHourMinute(timeText, period) ?: return null
+        val (hour, minute) = parsed
+        val formatted = "%02d:%02d".format(hour, minute)
+        return plan(
+            AgentAction.SetAlarm(hour = hour, minute = minute, label = label),
+            "Programar alarma a las $formatted",
+            raw
+        )
+    }
+
+    private fun matchTimer(norm: String, raw: String): AgentActionPlan? {
+        val match = timerRegex.find(norm) ?: return null
+        val qtyText = match.groupValues[1].trim()
+        val unit = match.groupValues[2].trim()
+        val label = match.groupValues[3].trim().takeIf { it.isNotBlank() }
+
+        val amount = SpanishTextNormalizer.parseSpanishNumber(qtyText) ?: return null
+        if (amount <= 0) return null
+
+        val seconds = when {
+            unit.startsWith("hora") -> amount * 3600
+            unit.startsWith("minuto") -> amount * 60
+            else -> amount
+        }
+        return plan(
+            AgentAction.SetTimer(seconds = seconds, label = label),
+            "Temporizador de $amount $unit",
+            raw
+        )
+    }
+
+    private fun matchTypeText(norm: String, raw: String): AgentActionPlan? {
+        val prefixes = listOf(
+            "escribe y envia ",
+            "escribir y enviar ",
+            "escribe ",
+            "escribir ",
+            "dicta ",
+            "dictar ",
+            "ingresa ",
+            "teclea "
+        )
+        for (prefix in prefixes) {
+            if (norm.startsWith(prefix)) {
+                val submit = prefix.contains("envia")
+                val payload = extractOriginalPayload(raw, prefix.trim().split(" ").size)
+                if (payload.isNotBlank()) {
+                    val label = if (submit) "Escribir y enviar \"$payload\"" else "Escribir \"$payload\""
+                    return plan(AgentAction.TypeText(text = payload, submit = submit), label, raw)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun matchClickElement(norm: String, raw: String): AgentActionPlan? {
+        val longPressPrefixes = listOf(
+            "manten presionado ",
+            "mantener presionado ",
+            "pulsacion larga en ",
+            "pulsa largo "
+        )
+        for (prefix in longPressPrefixes) {
+            if (norm.startsWith(prefix)) {
+                val target = norm.removePrefix(prefix).removeLeadingArticles()
+                if (target.isNotBlank()) {
+                    return plan(
+                        AgentAction.ClickElement(query = target, longClick = true),
+                        "Mantener presionado \"$target\"",
+                        raw
+                    )
+                }
+            }
+        }
+
+        val clickPrefixes = listOf(
+            "haz clic en ",
+            "hacer clic en ",
+            "haz click en ",
+            "toca en ",
+            "toca ",
+            "tocar ",
+            "pulsa en ",
+            "pulsa ",
+            "pulsar ",
+            "presiona en ",
+            "presiona ",
+            "presionar ",
+            "selecciona ",
+            "seleccionar ",
+            "aprieta ",
+            "clic en ",
+            "click en "
+        )
+        for (prefix in clickPrefixes) {
+            if (norm.startsWith(prefix)) {
+                val target = norm.removePrefix(prefix).removeLeadingArticles()
+                if (target.isNotBlank()) {
+                    return plan(
+                        AgentAction.ClickElement(query = target, longClick = false),
+                        "Tocar \"$target\"",
+                        raw
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun matchOpenApp(norm: String, raw: String): AgentActionPlan? {
+        val prefixes = listOf(
+            "abre la aplicacion ",
+            "abrir la aplicacion ",
+            "abre la app ",
+            "abrir la app ",
+            "abre ",
+            "abrir ",
+            "inicia ",
+            "iniciar ",
+            "lanza ",
+            "lanzar "
+        )
+        for (prefix in prefixes) {
+            if (norm.startsWith(prefix)) {
+                val target = norm.removePrefix(prefix).removeLeadingArticles()
+                if (target.isNotBlank()) {
+                    return plan(
+                        AgentAction.OpenApp(appQuery = target),
+                        "Abrir aplicación \"$target\"",
+                        raw
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun matchSearchOrDial(norm: String, raw: String): AgentActionPlan? {
+        val searchPrefixes = listOf("busca en internet ", "busca ", "buscar ")
+        for (prefix in searchPrefixes) {
+            if (norm.startsWith(prefix)) {
+                val query = extractOriginalPayload(raw, prefix.trim().split(" ").size)
+                if (query.isNotBlank()) {
+                    return plan(AgentAction.WebSearch(query), "Buscar \"$query\"", raw)
+                }
+            }
+        }
+
+        val dialPrefixes = listOf("llama a ", "llamar a ", "marca ", "marcar ")
+        for (prefix in dialPrefixes) {
+            if (norm.startsWith(prefix)) {
+                val target = norm.removePrefix(prefix).trim()
+                if (target.isNotBlank()) {
+                    return plan(AgentAction.DialNumber(target), "Marcar \"$target\"", raw)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseHourMinute(timeText: String, period: String): Pair<Int, Int>? {
+        val hour: Int
+        val minute: Int
+
+        if (timeText.contains(":")) {
+            val parts = timeText.split(":")
+            if (parts.size != 2) return null
+            hour = parts[0].trim().toIntOrNull() ?: return null
+            minute = parts[1].trim().toIntOrNull() ?: return null
+        } else if (timeText.contains(" y ")) {
+            val idx = timeText.indexOf(" y ")
+            val hourPart = timeText.substring(0, idx).trim()
+            val minPart = timeText.substring(idx + 3).trim()
+            hour = SpanishTextNormalizer.parseSpanishNumber(hourPart) ?: return null
+            minute = SpanishTextNormalizer.parseSpanishNumber(minPart) ?: return null
+        } else {
+            val tokens = timeText.split(" ").filter { it.isNotBlank() }
+            if (tokens.size == 2 && tokens[0].toIntOrNull() != null && tokens[1].toIntOrNull() != null) {
+                hour = tokens[0].toInt()
+                minute = tokens[1].toInt()
+            } else {
+                hour = SpanishTextNormalizer.parseSpanishNumber(timeText) ?: return null
+                minute = 0
+            }
+        }
+
+        var adjustedHour = hour
+        if (period in setOf("tarde", "noche", "pm") && adjustedHour in 1..11) {
+            adjustedHour += 12
+        } else if (period in setOf("manana", "mañana", "am") && adjustedHour == 12) {
+            adjustedHour = 0
+        }
+
+        if (adjustedHour !in 0..23 || minute !in 0..59) return null
+        return adjustedHour to minute
+    }
+
+    private fun extractOriginalPayload(raw: String, prefixWordCount: Int): String {
+        val tokens = raw.trim().split(Regex("\\s+"))
+        if (tokens.size <= prefixWordCount) return ""
+        return tokens.drop(prefixWordCount).joinToString(" ").trim()
+    }
+
+    private fun String.removeLeadingArticles(): String {
+        val articles = listOf("el boton ", "la opcion ", "el icono ", "el ", "la ", "los ", "las ")
+        var result = this.trim()
+        for (article in articles) {
+            if (result.startsWith(article)) {
+                result = result.removePrefix(article).trim()
+                break
+            }
+        }
+        return result
+    }
+
+    private fun plan(action: AgentAction, summary: String, raw: String): AgentActionPlan =
+        AgentActionPlan(
+            actions = listOf(action),
+            source = InterpretationSource.RULE_ENGINE,
+            confidence = 1.0f,
+            summary = summary,
+            rawUtterance = raw
+        )
+}
