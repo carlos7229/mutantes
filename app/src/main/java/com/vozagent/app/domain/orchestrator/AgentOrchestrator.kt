@@ -51,6 +51,7 @@ class AgentOrchestrator(
     private val wakeWordDetector: WakeWordDetector = WakeWordDetector(),
     private val settingsFlow: StateFlow<AgentSettings>,
     private val adaptiveMemory: com.vozagent.app.domain.memory.AdaptiveMemoryRepository? = null,
+    private val embeddedClassifier: com.vozagent.app.domain.nlu.EmbeddedIntentClassifier? = null,
     private val localLlmAvailableProvider: () -> Boolean = { false },
     private val localLlmNameProvider: () -> String = { "Sin modelo LLM cargado" },
     private val onRequestStopService: () -> Unit = {},
@@ -65,6 +66,7 @@ class AgentOrchestrator(
             val options: List<DisambiguationOption>,
             val remainingActions: List<AgentAction>,
             val sourcePlan: AgentActionPlan,
+            val targetPackageName: String? = null,
             override val prompt: String,
             override val quickReplies: List<String>
         ) : PendingInteraction
@@ -84,6 +86,7 @@ class AgentOrchestrator(
             val suggestions: List<String>,
             val remainingActions: List<AgentAction>,
             val sourcePlan: AgentActionPlan,
+            val targetPackageName: String? = null,
             override val prompt: String,
             override val quickReplies: List<String>
         ) : PendingInteraction
@@ -157,6 +160,13 @@ class AgentOrchestrator(
                     source = com.vozagent.app.domain.memory.TrainingExampleSource.USER_CORRECTION
                 )
             )
+            val firstAction = interpreted.actions.firstOrNull()
+            val mappedIntent = firstAction?.let {
+                com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.mapActionToIntent(it)
+            }
+            if (mappedIntent != null) {
+                embeddedClassifier?.reinforceExample(cleanOrig, mappedIntent)
+            }
         }
         return "Aprendido: cuando digas «$cleanOrig» ejecutaré «$cleanTarget»."
     }
@@ -467,8 +477,9 @@ class AgentOrchestrator(
                             targetLabel = interaction.query,
                             occurrenceIndex = parsed.option.index
                         )
+                        val refocusPrefix = buildRefocusActionsIfInVozAgent(interaction.targetPackageName)
                         val resumedPlan = interaction.sourcePlan.copy(
-                            actions = listOf(selectAction) + interaction.remainingActions,
+                            actions = refocusPrefix + listOf(selectAction) + interaction.remainingActions,
                             summary = "Abrir ${parsed.option.label}"
                         )
                         runPlanWithGuidance(resumedPlan, primaryReply, triggeredByVoice)
@@ -568,8 +579,9 @@ class AgentOrchestrator(
                             else ->
                                 AgentAction.SearchInApp(query = parsed.newQuery, openMatch = true)
                         }
+                        val refocusPrefix = buildRefocusActionsIfInVozAgent(interaction.targetPackageName)
                         val resumedPlan = interaction.sourcePlan.copy(
-                            actions = listOf(retryAction) + interaction.remainingActions,
+                            actions = refocusPrefix + listOf(retryAction) + interaction.remainingActions,
                             summary = "Reintentar con \"${parsed.newQuery}\""
                         )
                         runPlanWithGuidance(resumedPlan, primaryReply, triggeredByVoice)
@@ -811,10 +823,11 @@ class AgentOrchestrator(
                 return ActionExecutionResult(true, action.question)
             }
 
-            // Critical pre-execution guard: verify messaging/typing actions actually make sense on the visible screen
+            // Objective Screen Grounding Skill verification before executing UI-dependent actions
             val isUnconfirmedDirectAction = index == 0 && when (action) {
                 is AgentAction.ClickElement -> !action.confirmed
                 is AgentAction.TypeText -> !action.confirmed
+                is AgentAction.SearchInApp, is AgentAction.Scroll -> true
                 else -> false
             }
             if (settings.guidedConfirmationEnabled && isUnconfirmedDirectAction) {
@@ -822,21 +835,21 @@ class AgentOrchestrator(
                 val ctx = initialContext ?: ScreenContextAnalyzer.analyze(snap)
                 val hasReliableUi = (snap != null && snap.nodes.isNotEmpty()) || ctx.isVozAgent
                 if (hasReliableUi) {
-                    val mismatch = ScreenContextAnalyzer.checkActionMismatchWithScreen(action, ctx)
-                    if (mismatch != null) {
+                    val grounding = ScreenGroundingSkill.verifyPlanAgainstScreen(plan, snap, ctx)
+                    if (grounding.verdict != ScreenGroundingSkill.AlignmentVerdict.ALIGNED) {
                         val interaction = PendingInteraction.ClarifyIntent(
                             originalUtterance = utterance,
-                            proposedActions = mismatch.proposedActions,
-                            proposedSummary = mismatch.proposedSummary,
-                            prompt = mismatch.prompt,
-                            quickReplies = mismatch.quickReplies
+                            proposedActions = grounding.proposedActions.takeIf { it.isNotEmpty() },
+                            proposedSummary = grounding.proposedSummary,
+                            prompt = grounding.question,
+                            quickReplies = grounding.quickReplies.ifEmpty { listOf("Leer pantalla", "Cancelar") }
                         )
                         pendingInteraction = interaction
                         val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
-                        recordExecution(utterance, "Verificación de pantalla (${ctx.appDisplayName})", plan.source, false, mismatch.prompt, latency)
-                        speakWithoutEcho(mismatch.prompt)
+                        recordExecution(utterance, "Verificación de pantalla (${ctx.appDisplayName})", plan.source, false, grounding.question, latency)
+                        speakWithoutEcho(grounding.question)
                         enterWaitingForUserResponseState(interaction)
-                        return ActionExecutionResult(false, mismatch.prompt)
+                        return ActionExecutionResult(false, grounding.question)
                     }
                 }
             }
@@ -894,6 +907,9 @@ class AgentOrchestrator(
             // Guided branch: did the action ask for Disambiguation or Not-Found Recovery?
             val promptRequest = lastResult.interactionPrompt
             if (!lastResult.success && promptRequest != null && settings.guidedConfirmationEnabled) {
+                val activeExternalPkg = accessibilityGateway.currentPackageName()
+                    ?.takeUnless { it.startsWith("com.vozagent.app") }
+                    ?: initialSnapshot?.packageName?.takeUnless { it.startsWith("com.vozagent.app") }
                 val interaction = when (promptRequest) {
                     is InteractionPrompt.DisambiguateOptions -> {
                         val quick = promptRequest.options.map { "${it.index + 1}. ${it.label}" } + "Cancelar"
@@ -902,6 +918,7 @@ class AgentOrchestrator(
                             options = promptRequest.options,
                             remainingActions = remaining,
                             sourcePlan = plan,
+                            targetPackageName = activeExternalPkg,
                             prompt = lastResult.spokenFeedback,
                             quickReplies = quick
                         )
@@ -920,6 +937,7 @@ class AgentOrchestrator(
                             suggestions = promptRequest.visibleSuggestions,
                             remainingActions = remaining,
                             sourcePlan = plan,
+                            targetPackageName = activeExternalPkg,
                             prompt = recoveryPrompt,
                             quickReplies = quick
                         )
@@ -1270,6 +1288,20 @@ class AgentOrchestrator(
                 lastFeedback = feedback,
                 history = (listOf(entry) + current.history).take(MAX_HISTORY_ITEMS)
             )
+        }
+    }
+
+    private fun buildRefocusActionsIfInVozAgent(targetPackageName: String?): List<AgentAction> {
+        if (targetPackageName.isNullOrBlank()) return emptyList()
+        if (targetPackageName.startsWith("com.vozagent.app")) return emptyList()
+        val currentPkg = accessibilityGateway.currentPackageName() ?: return emptyList()
+        return if (currentPkg.startsWith("com.vozagent.app") || currentPkg != targetPackageName) {
+            listOf(
+                AgentAction.OpenApp(targetPackageName),
+                AgentAction.WaitForUi(1200L, "Volviendo a la aplicación")
+            )
+        } else {
+            emptyList()
         }
     }
 

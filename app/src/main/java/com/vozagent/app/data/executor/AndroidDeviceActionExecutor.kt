@@ -36,7 +36,7 @@ class AndroidDeviceActionExecutor(
             accessibilityGateway.performGlobalNavigation(action.action)
 
         is AgentAction.ClickElement ->
-            accessibilityGateway.clickElementByQuery(action.query, action.longClick)
+            accessibilityGateway.clickElementVerified(action.query, action.longClick)
 
         is AgentAction.TypeText ->
             accessibilityGateway.typeTextInFocusedField(action.text, action.submit)
@@ -45,7 +45,7 @@ class AndroidDeviceActionExecutor(
             accessibilityGateway.searchInCurrentApp(action.query, action.openMatch)
 
         is AgentAction.SelectDisambiguatedOption ->
-            accessibilityGateway.clickMatchingOccurrence(action.targetLabel, action.occurrenceIndex)
+            accessibilityGateway.clickOccurrenceVerified(action.targetLabel, action.occurrenceIndex)
 
         is AgentAction.WaitForUi -> waitForUiTransition(action.durationMs)
 
@@ -112,6 +112,16 @@ class AndroidDeviceActionExecutor(
             }
 
             val pm = context.packageManager
+
+            // Direct package-name launch (used when returning to a target app after disambiguation)
+            if (rawQuery.contains('.') && !rawQuery.contains(' ')) {
+                val directIntent = pm.getLaunchIntentForPackage(rawQuery.trim())
+                if (directIntent != null) {
+                    launchIntent(directIntent)
+                    return@withContext ActionExecutionResult(true, "Volviendo a la aplicación.")
+                }
+            }
+
             val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0))

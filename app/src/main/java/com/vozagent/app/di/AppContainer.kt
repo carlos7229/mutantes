@@ -71,6 +71,13 @@ class AppContainer(private val appContext: Context) {
 
     val ruleInterpreter: RuleBasedSpanishInterpreter = RuleBasedSpanishInterpreter()
 
+    val embeddedIntentClassifier: com.vozagent.app.domain.nlu.EmbeddedIntentClassifier? = runCatching {
+        appContext.assets.open(com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.ASSET_MODEL_PATH)
+            .bufferedReader(Charsets.UTF_8)
+            .use { it.readText() }
+            .let { com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.fromJson(it) }
+    }.getOrNull()
+
     private var orchestratorRef: AgentOrchestrator? = null
 
     val localLlmInterpreter: LocalLlmInterpreter = LocalLlmInterpreter(
@@ -82,7 +89,8 @@ class AppContainer(private val appContext: Context) {
     val hybridInterpreter: HybridCommandInterpreter = HybridCommandInterpreter(
         ruleInterpreter = ruleInterpreter,
         llmInterpreter = localLlmInterpreter,
-        isLlmFallbackEnabled = { settingsRepository.settings.value.localLlmFallbackEnabled }
+        isLlmFallbackEnabled = { settingsRepository.settings.value.localLlmFallbackEnabled },
+        embeddedClassifier = embeddedIntentClassifier
     )
 
     val actionExecutor: DeviceActionExecutor = AndroidDeviceActionExecutor(
@@ -99,6 +107,7 @@ class AppContainer(private val appContext: Context) {
         ttsGateway = ttsGateway,
         settingsFlow = settingsRepository.settings,
         adaptiveMemory = adaptiveMemoryRepository,
+        embeddedClassifier = embeddedIntentClassifier,
         localLlmAvailableProvider = { localLlmInterpreter.isAvailable },
         localLlmNameProvider = { localLlmInterpreter.providerName },
         onRequestStopService = { VozListeningService.stop(appContext) }

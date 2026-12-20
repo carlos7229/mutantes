@@ -77,6 +77,7 @@ enum class VolumeDirection {
 @Serializable
 enum class InterpretationSource {
     RULE_ENGINE,
+    EMBEDDED_ML,
     LOCAL_LLM
 }
 
@@ -229,12 +230,29 @@ data class UiNodeInfo(
     val isClickable: Boolean = false,
     val isEditable: Boolean = false,
     val isScrollable: Boolean = false,
-    val isFocused: Boolean = false
+    val isFocused: Boolean = false,
+    val boundsLeft: Int = 0,
+    val boundsTop: Int = 0,
+    val boundsRight: Int = 0,
+    val boundsBottom: Int = 0,
+    val hasClickableAncestor: Boolean = false
 ) {
     val displayLabel: String
         get() = listOfNotNull(text?.takeIf { it.isNotBlank() }, contentDescription?.takeIf { it.isNotBlank() })
             .firstOrNull()
             .orEmpty()
+
+    val hasValidBounds: Boolean
+        get() = boundsRight > boundsLeft && boundsBottom > boundsTop
+
+    val centerX: Int
+        get() = (boundsLeft + boundsRight) / 2
+
+    val centerY: Int
+        get() = (boundsTop + boundsBottom) / 2
+
+    val heightPx: Int
+        get() = (boundsBottom - boundsTop).coerceAtLeast(0)
 }
 
 @Serializable

@@ -17,8 +17,12 @@ interface AccessibilityGateway {
     fun captureScreenSnapshot(): UiScreenSnapshot?
     fun performGlobalNavigation(action: GlobalNavAction): ActionExecutionResult
     fun clickElementByQuery(query: String, longClick: Boolean = false): ActionExecutionResult
+    suspend fun clickElementVerified(query: String, longClick: Boolean = false): ActionExecutionResult =
+        clickElementByQuery(query, longClick)
     fun clickMatchingOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult =
         clickElementByQuery(query, longClick = false)
+    suspend fun clickOccurrenceVerified(query: String, occurrenceIndex: Int): ActionExecutionResult =
+        clickMatchingOccurrence(query, occurrenceIndex)
     fun typeTextInFocusedField(text: String, submit: Boolean = false): ActionExecutionResult
     suspend fun searchInCurrentApp(query: String, openMatch: Boolean = true): ActionExecutionResult
     fun performScroll(direction: ScrollDirection): ActionExecutionResult

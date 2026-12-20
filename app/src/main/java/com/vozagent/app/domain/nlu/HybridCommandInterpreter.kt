@@ -4,14 +4,18 @@ import com.vozagent.app.domain.model.AgentActionPlan
 import com.vozagent.app.domain.model.UiScreenSnapshot
 
 /**
- * Hybrid NLU coordinator:
- * 1. Fast-path deterministic Spanish rule engine (<5ms, zero battery overhead).
- * 2. Optional local on-device LLM fallback for free-form natural language and multi-step UI plans.
+ * 3-tier 100% offline Hybrid NLU coordinator:
+ * 1. Fast-path deterministic Spanish rule engine (<2ms, zero battery overhead).
+ * 2. Bundled offline Spanish Intent ML Classifier (<3ms, trained & packaged inside APK,
+ *    with on-device incremental online learning from Adaptive Memory).
+ * 3. Optional local on-device LLM fallback (MediaPipe Gemma/Qwen `.task` + LoRA) for
+ *    free-form natural language and complex multi-step UI plans.
  */
 class HybridCommandInterpreter(
     private val ruleInterpreter: RuleBasedSpanishInterpreter,
     private val llmInterpreter: LocalLlmInterpreter,
-    private val isLlmFallbackEnabled: () -> Boolean
+    private val isLlmFallbackEnabled: () -> Boolean,
+    private val embeddedClassifier: EmbeddedIntentClassifier? = null
 ) : CommandInterpreter {
 
     override suspend fun interpret(
@@ -19,6 +23,8 @@ class HybridCommandInterpreter(
         screenSnapshot: UiScreenSnapshot?
     ): AgentActionPlan? {
         ruleInterpreter.interpret(utterance, screenSnapshot)?.let { return it }
+
+        embeddedClassifier?.interpret(utterance, screenSnapshot)?.let { return it }
 
         if (isLlmFallbackEnabled() && llmInterpreter.isAvailable) {
             return llmInterpreter.interpret(utterance, screenSnapshot)

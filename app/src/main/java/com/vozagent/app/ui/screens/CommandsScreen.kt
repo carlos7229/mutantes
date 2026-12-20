@@ -244,6 +244,7 @@ private fun HistoryCard(
                 ) {
                     val engineBadge = when (record.source) {
                         InterpretationSource.RULE_ENGINE -> "Reglas · ${record.latencyMs} ms"
+                        InterpretationSource.EMBEDDED_ML -> "ML Local · ${record.latencyMs} ms"
                         InterpretationSource.LOCAL_LLM -> "IA Local · ${record.latencyMs} ms"
                     }
                     Text(

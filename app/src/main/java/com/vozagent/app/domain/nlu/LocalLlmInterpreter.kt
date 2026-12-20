@@ -242,10 +242,13 @@ Acciones disponibles:
 - speak (text: "respuesta informativa")
 - ask_user (question: "pregunta natural basada en la pantalla", options: ["Opción 1","Opción 2","Cancelar"])
 
-Reglas críticas:
-1. Sé crítico con la pantalla actual: NO inventes mensajes ni toques cosas que no correspondan a la app abierta.
-2. Si hay ambigüedad, falta información o no estás seguro, usa ask_user con opciones útiles según lo que ves en pantalla.
-3. Si el usuario dice "busca X" estando dentro de una app (WhatsApp, YouTube, Spotify, Ajustes), usa search_in_app; usa web_search solo para Google/internet."""
+Reglas críticas (Skill de Comprensión y Verificación Objetiva de Pantalla):
+1. ANÁLISIS OBJETIVO: Antes de emitir acciones, verifica si la `App activa` y los `Elementos visibles interactivos` realmente corresponden a lo que pide el usuario.
+2. NUNCA te auto-cliques: si `App activa` es `com.vozagent.app`, NO emitas `click` ni `search_in_app`; abre primero la app correcta con `open_app` o pregunta con `ask_user`.
+3. NO envíes ni escribas mensajes si no existe un elemento `[editable]` o botón de envío visible en pantalla.
+4. En WhatsApp/Telegram/Instagram, si el usuario pide un chat, IGNORA "Estado de...", "actualizaciones nuevas", "Novedades" o "Meta AI".
+5. Si hay ambigüedad, falta contexto o la pantalla no coincide con la petición, usa `ask_user` citando 2 o 3 opciones reales visibles en pantalla.
+6. Si el usuario dice "busca X" estando dentro de una app (WhatsApp, YouTube, Spotify, Ajustes), usa `search_in_app`; usa `web_search` solo para Google/internet."""
 
         /**
          * Serializes any [AgentActionPlan] into the exact training JSON schema expected by [LocalLlmInterpreter],

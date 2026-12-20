@@ -69,6 +69,6 @@ VOZAGENT_KEY_PASSWORD=... \
 
 ## APK precompilado
 
-En [`releases/VozAgent-v2.0.0-offline-release.apk`](releases/VozAgent-v2.0.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, cerebro IA 100% offline con **MediaPipe GenAI + soporte LoRA `.bin`**, aprendizaje adaptativo local por voz/correcciones, exportación `.jsonl` + script gratuito en [`training/train_vozagent_lora.py`](training/train_vozagent_lora.py), Escudo Financiero y **cero permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`**).
+En [`releases/VozAgent-v2.1.0-offline-release.apk`](releases/VozAgent-v2.1.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, **modelo ML offline de intenciones entrenado y empaquetado dentro del APK** + aprendizaje incremental en dispositivo, **Skill de Verificación Objetiva de Pantalla**, **toque táctil real por coordenadas (`dispatchGesture`) + perfil anti-Estados para WhatsApp y universal para cualquier app**, cerebro IA 100% offline con MediaPipe GenAI + soporte LoRA `.bin`, exportación `.jsonl` + scripts en [`training/`](training/), Escudo Financiero y **cero permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`**).
 
 > **Nota para Android 13–15+:** Al instalar APKs fuera de Play Store que utilizan `AccessibilityService`, Android puede pedir activar **Ajustes → Aplicaciones → VozAgent → menú `⋮` → Permitir ajustes restringidos** (o instalar vía `adb install` para evitar restricciones de sideloading).

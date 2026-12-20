@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.vozagent.app.domain.executor.AccessibilityGateway
+import com.vozagent.app.domain.executor.ScreenTargetResolver
 import com.vozagent.app.domain.executor.UiNodeMatcher
 import com.vozagent.app.domain.model.ActionExecutionResult
 import com.vozagent.app.domain.model.AgentSettings
@@ -79,9 +80,19 @@ object AccessibilityBridge : AccessibilityGateway {
         return service.clickMatchingNode(query, longClick)
     }
 
+    override suspend fun clickElementVerified(query: String, longClick: Boolean): ActionExecutionResult {
+        val service = serviceRef?.get() ?: return notConnectedResult()
+        return service.clickMatchingNodeVerified(query, longClick)
+    }
+
     override fun clickMatchingOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult {
         val service = serviceRef?.get() ?: return notConnectedResult()
         return service.clickDistinctOccurrence(query, occurrenceIndex)
+    }
+
+    override suspend fun clickOccurrenceVerified(query: String, occurrenceIndex: Int): ActionExecutionResult {
+        val service = serviceRef?.get() ?: return notConnectedResult()
+        return service.clickDistinctOccurrenceVerified(query, occurrenceIndex)
     }
 
     override fun typeTextInFocusedField(text: String, submit: Boolean): ActionExecutionResult {
@@ -220,31 +231,86 @@ class VozAccessibilityService : AccessibilityService() {
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
+        val pkg = root.packageName?.toString()
+        if (isVozAgentPackage(pkg)) {
+            return ActionExecutionResult(
+                false,
+                "Sigo dentro de VozAgent. Abre primero la aplicación donde quieres tocar \"$query\"."
+            )
+        }
 
         val indexed = collectIndexedNodes(root)
-        val best = UiNodeMatcher.findBestMatch(
-            nodes = indexed.map { it.info },
-            rawQuery = query,
-            minimumScore = minimumScore,
-            excludeEditable = excludeEditable
-        ) ?: return ActionExecutionResult(
-            success = false,
-            spokenFeedback = "No encontré \"$query\" en la pantalla.",
-            interactionPrompt = InteractionPrompt.NotFoundRecovery(
-                query = query,
-                visibleSuggestions = topVisibleSuggestions(indexed)
+        val best = resolveSingleClickCandidate(pkg, indexed, query, excludeEditable, minimumScore)
+            ?: return ActionExecutionResult(
+                success = false,
+                spokenFeedback = "No encontré \"$query\" en la pantalla.",
+                interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                    query = query,
+                    visibleSuggestions = topVisibleSuggestions(indexed)
+                )
             )
-        )
 
-        val targetEntry = indexed.firstOrNull { it.info.id == best.node.id }
-            ?: return ActionExecutionResult(false, "El elemento \"$query\" ya no está visible.")
-
-        val clicked = clickNodeOrGesture(targetEntry.rawNode, longClick)
+        val clicked = clickNodeOrGesture(best.entry.rawNode, longClick, preferGesture = best.preferGesture)
         if (clicked) {
+            val cleanLabel = ScreenTargetResolver.cleanOptionLabel(pkg, best.entry.info.displayLabel)
             val verb = if (longClick) "Mantuve presionado" else "Toqué"
-            return ActionExecutionResult(true, "$verb ${best.node.displayLabel}.")
+            return ActionExecutionResult(true, "$verb $cleanLabel.")
         }
-        return ActionExecutionResult(false, "Encontré \"${best.node.displayLabel}\", pero no respondió al toque.")
+        return ActionExecutionResult(false, "Encontré \"${best.entry.info.displayLabel}\", pero no respondió al toque.")
+    }
+
+    suspend fun clickMatchingNodeVerified(
+        query: String,
+        longClick: Boolean,
+        excludeEditable: Boolean = false,
+        minimumScore: Double = 0.55
+    ): ActionExecutionResult {
+        val root = rootInActiveWindow
+            ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
+
+        checkActiveWindowBlocked(root)?.let { return it }
+        val pkg = root.packageName?.toString()
+        if (isVozAgentPackage(pkg)) {
+            return ActionExecutionResult(
+                false,
+                "Sigo dentro de VozAgent. Abre primero la aplicación donde quieres tocar \"$query\"."
+            )
+        }
+
+        val indexed = collectIndexedNodes(root)
+        val best = resolveSingleClickCandidate(pkg, indexed, query, excludeEditable, minimumScore)
+            ?: return ActionExecutionResult(
+                success = false,
+                spokenFeedback = "No encontré \"$query\" en la pantalla.",
+                interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                    query = query,
+                    visibleSuggestions = topVisibleSuggestions(indexed)
+                )
+            )
+
+        val cleanLabel = ScreenTargetResolver.cleanOptionLabel(pkg, best.entry.info.displayLabel)
+        val outcome = tapNodeAndVerifyChange(
+            target = best.entry.rawNode,
+            longClick = longClick,
+            preferGesture = best.preferGesture,
+            beforeSignature = buildScreenSignature(pkg, indexed)
+        )
+        return when {
+            outcome.screenChanged -> {
+                val verb = if (longClick) "Mantuve presionado" else "Toqué y entré en"
+                ActionExecutionResult(true, "$verb $cleanLabel.")
+            }
+
+            outcome.dispatched -> {
+                val verb = if (longClick) "Mantuve presionado" else "Toqué"
+                ActionExecutionResult(true, "$verb $cleanLabel.")
+            }
+
+            else -> ActionExecutionResult(
+                false,
+                "Encontré \"$cleanLabel\", pero no pude simular el toque sobre ese elemento."
+            )
+        }
     }
 
     /**
@@ -255,9 +321,16 @@ class VozAccessibilityService : AccessibilityService() {
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
+        val pkg = root.packageName?.toString()
+        if (isVozAgentPackage(pkg)) {
+            return ActionExecutionResult(
+                false,
+                "Sigo dentro de VozAgent y no puedo tocar resultados de otra app aquí."
+            )
+        }
 
         val indexed = collectIndexedNodes(root)
-        val distinct = findDistinctRowMatches(indexed, query, minimumScore = 0.60)
+        val distinct = findDistinctRowMatches(pkg, indexed, query, minimumScore = 0.58)
         val chosen = distinct.getOrNull(occurrenceIndex)
             ?: distinct.firstOrNull()
             ?: return ActionExecutionResult(
@@ -269,39 +342,113 @@ class VozAccessibilityService : AccessibilityService() {
                 )
             )
 
-        val clicked = clickNodeOrGesture(chosen.entry.rawNode, longClick = false)
+        val cleanLabel = ScreenTargetResolver.cleanOptionLabel(pkg, chosen.entry.info.displayLabel)
+        val clicked = clickNodeOrGesture(chosen.entry.rawNode, longClick = false, preferGesture = chosen.preferGesture)
         return if (clicked) {
-            ActionExecutionResult(true, "Abrí ${chosen.entry.info.displayLabel}.")
+            ActionExecutionResult(true, "Abrí $cleanLabel.")
         } else {
-            ActionExecutionResult(false, "No pude abrir ${chosen.entry.info.displayLabel}.")
+            ActionExecutionResult(false, "No pude abrir $cleanLabel.")
+        }
+    }
+
+    suspend fun clickDistinctOccurrenceVerified(query: String, occurrenceIndex: Int): ActionExecutionResult {
+        val root = rootInActiveWindow
+            ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
+
+        checkActiveWindowBlocked(root)?.let { return it }
+        val pkg = root.packageName?.toString()
+        if (isVozAgentPackage(pkg)) {
+            return ActionExecutionResult(
+                false,
+                "Sigo dentro de VozAgent y no puedo tocar resultados de otra app aquí."
+            )
+        }
+
+        val indexed = collectIndexedNodes(root)
+        val distinct = findDistinctRowMatches(pkg, indexed, query, minimumScore = 0.58)
+        val chosen = distinct.getOrNull(occurrenceIndex)
+            ?: distinct.firstOrNull()
+            ?: return ActionExecutionResult(
+                success = false,
+                spokenFeedback = "Ya no encuentro \"$query\" en pantalla.",
+                interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                    query = query,
+                    visibleSuggestions = topVisibleSuggestions(indexed)
+                )
+            )
+
+        val cleanLabel = ScreenTargetResolver.cleanOptionLabel(pkg, chosen.entry.info.displayLabel)
+        val outcome = tapNodeAndVerifyChange(
+            target = chosen.entry.rawNode,
+            longClick = false,
+            preferGesture = true,
+            beforeSignature = buildScreenSignature(pkg, indexed)
+        )
+        return when {
+            outcome.screenChanged -> ActionExecutionResult(true, "Abrí $cleanLabel.")
+            outcome.dispatched -> ActionExecutionResult(
+                false,
+                "Simulé el toque sobre $cleanLabel, pero la pantalla no cambió. ¿Quieres que intente otra opción o lea la pantalla?"
+            )
+            else -> ActionExecutionResult(false, "No pude abrir $cleanLabel.")
         }
     }
 
     /**
-     * Guided in-app search (ideal for WhatsApp, Telegram, Contacts, etc.):
-     * - If 1 clear match is visible: opens it directly.
-     * - If 2+ distinct matching rows are visible (e.g. "Amor ❤️" and "Amor trabajo"):
-     *   pauses and returns [InteractionPrompt.DisambiguateOptions] so the agent asks the user!
-     * - If 0 matches visible: opens the app's search bar, types [query], waits for filtered results,
-     *   and applies the exact same 1 / 2+ / 0 guided check.
+     * Guided universal in-app search (WhatsApp, Telegram, Instagram, Messenger, YouTube, Contacts, etc.):
+     * - Blocks self-clicking VozAgent UI.
+     * - On WhatsApp, ensures the "Chats" tab is active before searching (never stays in Updates/Statuses).
+     * - Filters out statuses ("Estado de..."), channels, and Meta AI via [ScreenTargetResolver].
+     * - Uses real touch gesture simulation (`dispatchGesture`) + post-tap screen-change verification
+     *   so opening a chat or list row works reliably across any app.
      */
     suspend fun searchInActiveApp(query: String, openMatch: Boolean): ActionExecutionResult {
-        val initialRoot = rootInActiveWindow
+        var initialRoot = rootInActiveWindow
             ?: return ActionExecutionResult(false, "No puedo leer la aplicación actual.")
 
         checkActiveWindowBlocked(initialRoot)?.let { return it }
+        var pkg = initialRoot.packageName?.toString()
+        if (isVozAgentPackage(pkg)) {
+            return ActionExecutionResult(
+                false,
+                "Sigo dentro de VozAgent. Dime primero qué aplicación quieres abrir para buscar \"$query\"."
+            )
+        }
 
-        // Check visible matches first (score >= 0.72 so we catch multiple chats like "Amor" & "Amor casa")
-        val initialIndexed = collectIndexedNodes(initialRoot)
-        val initialMatches = findDistinctRowMatches(initialIndexed, query, minimumScore = 0.72)
+        var initialIndexed = collectIndexedNodes(initialRoot)
+
+        // WhatsApp guard: if user is on Novedades/Estados/Llamadas tab, tap "Chats" first!
+        val chatsTab = ScreenTargetResolver.findWhatsAppChatsTabIfNeeded(pkg, initialIndexed.map { it.info })
+        if (chatsTab != null) {
+            val tabEntry = initialIndexed.firstOrNull { it.info.id == chatsTab.id }
+            if (tabEntry != null) {
+                clickNodeOrGesture(tabEntry.rawNode, longClick = false, preferGesture = false)
+                delay(420L)
+                rootInActiveWindow?.let { refreshed ->
+                    initialRoot = refreshed
+                    pkg = refreshed.packageName?.toString()
+                    initialIndexed = collectIndexedNodes(refreshed)
+                }
+            }
+        }
+
+        // Check visible matches first (excluding statuses/updates/Meta AI via ScreenTargetResolver)
+        val initialMatches = findDistinctRowMatches(pkg, initialIndexed, query, minimumScore = 0.72)
 
         if (initialMatches.size > 1) {
-            return buildDisambiguationResult(query, initialMatches)
+            return buildDisambiguationResult(pkg, query, initialMatches)
         }
         if (initialMatches.size == 1 && openMatch) {
             val match = initialMatches.first()
-            if (clickNodeOrGesture(match.entry.rawNode, longClick = false)) {
-                return ActionExecutionResult(true, "Abrí ${match.entry.info.displayLabel}.")
+            val cleanLabel = ScreenTargetResolver.cleanOptionLabel(pkg, match.entry.info.displayLabel)
+            val outcome = tapNodeAndVerifyChange(
+                target = match.entry.rawNode,
+                longClick = false,
+                preferGesture = true,
+                beforeSignature = buildScreenSignature(pkg, initialIndexed)
+            )
+            if (outcome.screenChanged) {
+                return ActionExecutionResult(true, "Abrí $cleanLabel.")
             }
         }
 
@@ -336,16 +483,30 @@ class VozAccessibilityService : AccessibilityService() {
         repeat(3) { attempt ->
             delay(if (attempt == 0) 680L else 480L)
             val currentRoot = rootInActiveWindow ?: return@repeat
+            val currentPkg = currentRoot.packageName?.toString()
             val indexed = collectIndexedNodes(currentRoot)
-            val matches = findDistinctRowMatches(indexed, query, minimumScore = 0.62)
+            val matches = findDistinctRowMatches(currentPkg, indexed, query, minimumScore = 0.62)
 
             if (matches.size > 1) {
-                return buildDisambiguationResult(query, matches)
+                return buildDisambiguationResult(currentPkg, query, matches)
             }
             if (matches.size == 1) {
                 val single = matches.first()
-                if (clickNodeOrGesture(single.entry.rawNode, longClick = false)) {
-                    return ActionExecutionResult(true, "Encontré y abrí ${single.entry.info.displayLabel}.")
+                val cleanLabel = ScreenTargetResolver.cleanOptionLabel(currentPkg, single.entry.info.displayLabel)
+                val outcome = tapNodeAndVerifyChange(
+                    target = single.entry.rawNode,
+                    longClick = false,
+                    preferGesture = true,
+                    beforeSignature = buildScreenSignature(currentPkg, indexed)
+                )
+                if (outcome.screenChanged) {
+                    return ActionExecutionResult(true, "Encontré y abrí $cleanLabel.")
+                }
+                if (outcome.dispatched && attempt == 2) {
+                    return ActionExecutionResult(
+                        false,
+                        "Encontré $cleanLabel e intenté tocarlo, pero la pantalla no entró al resultado. ¿Quieres que lea la pantalla o intente de nuevo?"
+                    )
                 }
             }
         }
@@ -467,57 +628,93 @@ class VozAccessibilityService : AccessibilityService() {
         return ActionExecutionResult(true, summary, detail = visibleLabels.joinToString(" | "))
     }
 
+    private fun resolveSingleClickCandidate(
+        packageName: String?,
+        indexed: List<IndexedNode>,
+        query: String,
+        excludeEditable: Boolean,
+        minimumScore: Double
+    ): RowMatch? {
+        val nodes = if (excludeEditable) indexed.filterNot { it.info.isEditable } else indexed
+        val rowBandPx = (48 * resources.displayMetrics.density).toInt().coerceAtLeast(60)
+        val resolved = ScreenTargetResolver.resolveDistinctTargets(
+            packageName = packageName,
+            nodes = nodes.map { it.info },
+            rawQuery = query,
+            mode = ScreenTargetResolver.TargetMode.GENERAL_ELEMENT,
+            minimumScore = minimumScore,
+            rowBandPx = rowBandPx,
+            maxResults = 1
+        ).firstOrNull()
+
+        if (resolved != null) {
+            val entry = indexed.firstOrNull { it.info.id == resolved.node.id } ?: return null
+            return RowMatch(
+                entry = entry,
+                centerY = resolved.centerY,
+                score = resolved.score,
+                preferGesture = resolved.preferGestureTap
+            )
+        }
+
+        // Fallback to raw UiNodeMatcher for non-standard buttons/icons
+        val fallback = UiNodeMatcher.findBestMatch(
+            nodes = nodes.map { it.info },
+            rawQuery = query,
+            minimumScore = minimumScore,
+            excludeEditable = excludeEditable
+        ) ?: return null
+        val entry = indexed.firstOrNull { it.info.id == fallback.node.id } ?: return null
+        return RowMatch(
+            entry = entry,
+            centerY = entry.info.centerY,
+            score = fallback.score,
+            preferGesture = !entry.info.isClickable && entry.info.hasValidBounds
+        )
+    }
+
     /**
-     * Finds distinct visual rows matching [query], filtering out duplicate child/parent nodes
-     * belonging to the same list row (same vertical band) and skipping long message preview snippets.
+     * Finds distinct visual rows matching [query] using [ScreenTargetResolver],
+     * automatically excluding WhatsApp statuses ("Estado de..."), updates, channels,
+     * Meta AI prompts, and navigation chrome across all apps.
      */
     private fun findDistinctRowMatches(
+        packageName: String?,
         indexed: List<IndexedNode>,
         query: String,
         minimumScore: Double
     ): List<RowMatch> {
-        val candidates = UiNodeMatcher.findMatches(
+        val rowBandPx = (48 * resources.displayMetrics.density).toInt().coerceAtLeast(60)
+        val resolved = ScreenTargetResolver.resolveDistinctTargets(
+            packageName = packageName,
             nodes = indexed.map { it.info },
             rawQuery = query,
+            mode = ScreenTargetResolver.TargetMode.IN_APP_ITEM,
             minimumScore = minimumScore,
-            excludeEditable = true,
-            maxResults = 16
+            rowBandPx = rowBandPx,
+            maxResults = 4
         )
 
-        val rowMatches = mutableListOf<RowMatch>()
-        val rowBandPx = (48 * resources.displayMetrics.density).toInt().coerceAtLeast(60)
-
-        for (candidate in candidates) {
-            val entry = indexed.firstOrNull { it.info.id == candidate.node.id } ?: continue
-            val label = entry.info.displayLabel.trim()
-            if (label.isBlank() || label.length > 52) continue
-
-            val rect = Rect()
-            entry.rawNode.getBoundsInScreen(rect)
-            if (rect.isEmpty) continue
-
-            // Ignore top search header/chips area when a search EditText is open
-            val sameRowAlreadyAdded = rowMatches.any { existing ->
-                abs(existing.centerY - rect.centerY()) < rowBandPx
-            }
-            if (!sameRowAlreadyAdded) {
-                rowMatches.add(RowMatch(entry = entry, centerY = rect.centerY(), score = candidate.score))
-            }
-            if (rowMatches.size >= 4) break
+        return resolved.mapNotNull { target ->
+            val entry = indexed.firstOrNull { it.info.id == target.node.id } ?: return@mapNotNull null
+            RowMatch(
+                entry = entry,
+                centerY = target.centerY,
+                score = target.score,
+                preferGesture = target.preferGestureTap
+            )
         }
-
-        // Order top-to-bottom on screen so "el primero" = top row, "el segundo" = second row
-        return rowMatches.sortedBy { it.centerY }
     }
 
     private fun buildDisambiguationResult(
+        packageName: String?,
         query: String,
         matches: List<RowMatch>
     ): ActionExecutionResult {
         val options = matches.mapIndexed { idx, rowMatch ->
             DisambiguationOption(
                 index = idx,
-                label = rowMatch.entry.info.displayLabel.trim()
+                label = ScreenTargetResolver.cleanOptionLabel(packageName, rowMatch.entry.info.displayLabel)
             )
         }
         val spokenList = options.joinToString("; ") { "${it.index + 1}, ${it.label}" }
@@ -539,7 +736,67 @@ class VozAccessibilityService : AccessibilityService() {
             .distinct()
             .take(5)
 
-    private fun clickNodeOrGesture(target: AccessibilityNodeInfo, longClick: Boolean): Boolean {
+    /**
+     * Executes a tap on [target] and objectively verifies whether the screen changed.
+     * - When [preferGesture] is true (e.g. chat/list rows in WhatsApp, Telegram, Instagram, YouTube),
+     *   simulates a real touch gesture (`dispatchGesture`) at the clickable row center first,
+     *   and falls back to Accessibility `ACTION_CLICK` if the screen didn't change.
+     * - Otherwise tries `ACTION_CLICK` first, and if the screen didn't change, automatically
+     *   retries with a real touch gesture (`dispatchGesture`) at the exact row coordinates!
+     */
+    private suspend fun tapNodeAndVerifyChange(
+        target: AccessibilityNodeInfo,
+        longClick: Boolean,
+        preferGesture: Boolean,
+        beforeSignature: ScreenSignature
+    ): TapOutcome {
+        val durationMs = if (longClick) 650L else 65L
+        val firstDispatched = if (preferGesture && !longClick) {
+            dispatchTouchOnRowBounds(target, durationMs) || performAccessibilityClick(target, longClick)
+        } else {
+            performAccessibilityClick(target, longClick) || dispatchTouchOnRowBounds(target, durationMs)
+        }
+
+        if (!firstDispatched) {
+            return TapOutcome(dispatched = false, screenChanged = false)
+        }
+
+        delay(420L)
+        if (hasScreenChanged(beforeSignature)) {
+            return TapOutcome(dispatched = true, screenChanged = true)
+        }
+
+        // First method did not change the UI -> automatically retry with the opposite method!
+        val secondDispatched = if (preferGesture && !longClick) {
+            performAccessibilityClick(target, longClick)
+        } else {
+            dispatchTouchOnRowBounds(target, durationMs)
+        }
+
+        if (secondDispatched) {
+            delay(450L)
+            if (hasScreenChanged(beforeSignature)) {
+                return TapOutcome(dispatched = true, screenChanged = true)
+            }
+        }
+
+        return TapOutcome(dispatched = true, screenChanged = false)
+    }
+
+    private fun clickNodeOrGesture(
+        target: AccessibilityNodeInfo,
+        longClick: Boolean,
+        preferGesture: Boolean = false
+    ): Boolean {
+        val durationMs = if (longClick) 650L else 65L
+        return if (preferGesture && !longClick) {
+            dispatchTouchOnRowBounds(target, durationMs) || performAccessibilityClick(target, longClick)
+        } else {
+            performAccessibilityClick(target, longClick) || dispatchTouchOnRowBounds(target, durationMs)
+        }
+    }
+
+    private fun performAccessibilityClick(target: AccessibilityNodeInfo, longClick: Boolean): Boolean {
         val actionType = if (longClick) {
             AccessibilityNodeInfo.ACTION_LONG_CLICK
         } else {
@@ -548,7 +805,7 @@ class VozAccessibilityService : AccessibilityService() {
 
         var current: AccessibilityNodeInfo? = target
         var depth = 0
-        while (current != null && depth <= 5) {
+        while (current != null && depth <= 6) {
             val supportsAction = if (longClick) current.isLongClickable else current.isClickable
             if (supportsAction && current.performAction(actionType)) {
                 return true
@@ -556,18 +813,85 @@ class VozAccessibilityService : AccessibilityService() {
             current = current.parent
             depth++
         }
+        return false
+    }
 
-        val bounds = Rect()
-        target.getBoundsInScreen(bounds)
-        if (!bounds.isEmpty) {
-            return dispatchTapGesture(
-                x = bounds.exactCenterX(),
-                y = bounds.exactCenterY(),
-                durationMs = if (longClick) 650L else 80L
-            )
+    /**
+     * Simulates a real human touch gesture (`dispatchGesture`) at the center of the target node
+     * (or its nearest clickable row container when the text node itself has tiny/degenerate bounds).
+     */
+    private fun dispatchTouchOnRowBounds(target: AccessibilityNodeInfo, durationMs: Long): Boolean {
+        val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+
+        val nodeRect = Rect()
+        target.getBoundsInScreen(nodeRect)
+
+        val tapRect = if (!nodeRect.isEmpty && nodeRect.width() >= 12 && nodeRect.height() >= 12) {
+            nodeRect
+        } else {
+            findClickableAncestorBounds(target) ?: nodeRect
+        }
+
+        if (tapRect.isEmpty) return false
+
+        val tapX = tapRect.exactCenterX().coerceIn(8f, (screenW - 8).toFloat())
+        val tapY = tapRect.exactCenterY().coerceIn(8f, (screenH - 8).toFloat())
+        return dispatchTapGesture(x = tapX, y = tapY, durationMs = durationMs)
+    }
+
+    private fun findClickableAncestorBounds(target: AccessibilityNodeInfo): Rect? {
+        var current: AccessibilityNodeInfo? = target.parent
+        var depth = 0
+        while (current != null && depth <= 5) {
+            if (current.isClickable) {
+                val rect = Rect()
+                current.getBoundsInScreen(rect)
+                if (!rect.isEmpty) return rect
+            }
+            current = current.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun buildScreenSignature(packageName: String?, indexed: List<IndexedNode>): ScreenSignature {
+        val labels = indexed
+            .mapNotNull { it.info.displayLabel.takeIf { lbl -> lbl.isNotBlank() } }
+            .distinct()
+            .take(14)
+        val editableCount = indexed.count { it.info.isEditable }
+        val focusedIds = indexed.filter { it.info.isFocused }.map { it.info.viewIdResourceName.orEmpty() }
+        return ScreenSignature(
+            packageName = packageName,
+            editableCount = editableCount,
+            topLabels = labels,
+            focusedIds = focusedIds
+        )
+    }
+
+    private fun hasScreenChanged(before: ScreenSignature): Boolean {
+        val afterRoot = rootInActiveWindow ?: return false
+        val afterPkg = afterRoot.packageName?.toString()
+        if (afterPkg != before.packageName) return true
+
+        val afterIndexed = collectIndexedNodes(afterRoot)
+        val after = buildScreenSignature(afterPkg, afterIndexed)
+
+        if (after.editableCount != before.editableCount) return true
+        if (after.focusedIds != before.focusedIds) return true
+        if (after.topLabels != before.topLabels) {
+            // Confirm at least 2 labels differ (ignore minor clock/timestamp ticks)
+            val beforeSet = before.topLabels.toSet()
+            val afterSet = after.topLabels.toSet()
+            val changedCount = (beforeSet - afterSet).size + (afterSet - beforeSet).size
+            if (changedCount >= 2) return true
         }
         return false
     }
+
+    private fun isVozAgentPackage(packageName: String?): Boolean =
+        packageName != null && packageName.startsWith("com.vozagent.app")
 
     private fun checkActiveWindowBlocked(root: AccessibilityNodeInfo): ActionExecutionResult? {
         val pkg = root.packageName?.toString()
@@ -590,11 +914,12 @@ class VozAccessibilityService : AccessibilityService() {
 
     private fun collectIndexedNodes(root: AccessibilityNodeInfo): List<IndexedNode> {
         val results = ArrayList<IndexedNode>(64)
-        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-        queue.add(root to 0)
+        // Queue entries: Triple(node, depth, hasClickableAncestor)
+        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Boolean>>()
+        queue.add(Triple(root, 0, root.isClickable))
 
         while (queue.isNotEmpty() && results.size < MAX_NODES) {
-            val (node, depth) = queue.removeFirst()
+            val (node, depth, clickableAncestor) = queue.removeFirst()
             if (depth > MAX_DEPTH) continue
 
             if (node.isPassword) continue
@@ -607,6 +932,8 @@ class VozAccessibilityService : AccessibilityService() {
                 node.isEditable
 
             if (interesting && node.isVisibleToUser) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
                 val id = "n_${results.size}"
                 results.add(
                     IndexedNode(
@@ -619,16 +946,22 @@ class VozAccessibilityService : AccessibilityService() {
                             isClickable = node.isClickable,
                             isEditable = node.isEditable,
                             isScrollable = node.isScrollable,
-                            isFocused = node.isFocused
+                            isFocused = node.isFocused,
+                            boundsLeft = rect.left,
+                            boundsTop = rect.top,
+                            boundsRight = rect.right,
+                            boundsBottom = rect.bottom,
+                            hasClickableAncestor = clickableAncestor
                         ),
                         rawNode = node
                     )
                 )
             }
 
+            val nextClickableAncestor = clickableAncestor || node.isClickable
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { child ->
-                    queue.add(child to depth + 1)
+                    queue.add(Triple(child, depth + 1, nextClickableAncestor))
                 }
             }
         }
@@ -643,7 +976,20 @@ class VozAccessibilityService : AccessibilityService() {
     private data class RowMatch(
         val entry: IndexedNode,
         val centerY: Int,
-        val score: Double
+        val score: Double,
+        val preferGesture: Boolean = false
+    )
+
+    private data class TapOutcome(
+        val dispatched: Boolean,
+        val screenChanged: Boolean
+    )
+
+    private data class ScreenSignature(
+        val packageName: String?,
+        val editableCount: Int,
+        val topLabels: List<String>,
+        val focusedIds: List<String>
     )
 
     private data class SwipeCoords(
