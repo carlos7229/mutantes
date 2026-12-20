@@ -64,6 +64,6 @@ VOZAGENT_KEY_PASSWORD=... \
 
 ## APK precompilado
 
-En [`releases/VozAgent-v1.3.0-offline-release.apk`](releases/VozAgent-v1.3.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, motor Híbrido Vosk + Android On-Device, encadenamiento multipaso, Escudo Financiero y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
+En [`releases/VozAgent-v1.3.1-offline-release.apk`](releases/VozAgent-v1.3.1-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, motor Híbrido Vosk + Android On-Device, encadenamiento multipaso, Escudo Financiero y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
 
 > **Nota para Android 13–15+:** Al instalar APKs fuera de Play Store que utilizan `AccessibilityService`, Android puede pedir activar **Ajustes → Aplicaciones → VozAgent → menú `⋮` → Permitir ajustes restringidos** (o instalar vía `adb install` para evitar restricciones de sideloading).

@@ -29,6 +29,11 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         """(?i)(?:\s*[,;.]\s*|\s+)(?:y\s+cuando\s+esto\s+pase|cuando\s+esto\s+pase|cuando\s+abra|cuando\s+se\s+abra|cuando\s+cargue|y\s+despu[eé]s|despu[eé]s|y\s+luego|luego|y\s+entonces|entonces|a\s+continuaci[oó]n|seguido\s+de|y\s+finalmente|finalmente)\s+"""
     )
 
+    // Comma or semicolon directly followed by a command verb (e.g. "abre WhatsApp, busca el chat amor, escribe hola")
+    private val commaActionSplitter = Regex(
+        """(?i)\s*[,;]\s+(?=(?:dale\s+a?\s*enviar|env[ií]a(?:lo)?|mand[aá](?:lo)?|abre|abrir|busca|buscar|encuentra|toca|tocar|pulsa|pulsar|presiona|escribe|escribir|escr[ií]bele|dicta|dictar|d[ií]ctale|dictarle|baja|sube|vuelve|volver|atr[aá]s|inicio|lee|leer|silencia)\b)"""
+    )
+
     // Action-introducing conjunctions like "... y dale enviar", "... y busca el chat amor", "... y escribe hola"
     private val actionConjunctionSplitter = Regex(
         """(?i)\s+y\s+(?=(?:dale\s+a?\s*enviar|env[ií]a(?:lo)?|mand[aá](?:lo)?|abre|abrir|busca|buscar|encuentra|toca|tocar|pulsa|pulsar|presiona|escribe|escribir|escr[ií]bele|dicta|dictar|d[ií]ctale|dictarle|baja|sube|vuelve|volver|atras|atr[aá]s|inicio|lee|leer|silencia)\b)"""
@@ -41,7 +46,7 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         val correctedRaw = SpanishPhoneticCorrector.correct(utterance)
         if (correctedRaw.isBlank()) return null
 
-        // 1. Try multi-step split first when chain connectors are present
+        // 1. Try multi-step split first when chain connectors or comma-separated actions are present
         val clauses = splitChainedClauses(correctedRaw)
         if (clauses.size > 1) {
             val combinedActions = mutableListOf<AgentAction>()
@@ -52,7 +57,6 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
                 combinedActions.addAll(subPlan.actions)
                 summaries.add(subPlan.summary)
 
-                // Automatically insert smart UI waits between chained steps when UI transitions happen
                 val hasNext = index < clauses.lastIndex
                 if (hasNext) {
                     val lastAction = subPlan.actions.lastOrNull()
@@ -97,10 +101,15 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
             .map { it.trim().trim(',', ';', '.') }
             .filter { it.isNotBlank() }
 
+        val commaExpanded = primary.flatMap { segment ->
+            commaActionSplitter.split(segment)
+                .map { it.trim().trim(',', ';', '.') }
+                .filter { it.isNotBlank() }
+        }
+
         val expanded = mutableListOf<String>()
-        for (segment in primary) {
+        for (segment in commaExpanded) {
             val normSeg = SpanishTextNormalizer.normalize(segment)
-            // Keep "escribe y envia ..." intact as a single TypeText(submit=true) unless there is another clause
             if (normSeg.startsWith("escribe y envia ") || normSeg.startsWith("escribir y enviar ")) {
                 expanded.add(segment)
             } else {
@@ -200,20 +209,32 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         val prefixes = listOf(
             "busca el chat de ",
             "buscar el chat de ",
+            "busca un chat de ",
+            "buscar un chat de ",
             "busca el chat ",
             "buscar el chat ",
+            "busca un chat ",
+            "buscar un chat ",
             "abre el chat de ",
             "abrir el chat de ",
+            "abre un chat de ",
+            "abrir un chat de ",
             "abre el chat ",
             "abrir el chat ",
+            "abre un chat ",
+            "abrir un chat ",
             "entra al chat de ",
             "entra al chat ",
+            "entra a un chat ",
             "busca la conversacion de ",
             "busca la conversacion ",
+            "busca una conversacion ",
             "busca al contacto ",
             "busca el contacto ",
+            "busca un contacto ",
             "busca a ",
             "encuentra el chat ",
+            "encuentra un chat ",
             "encuentra a ",
             "busca aqui ",
             "buscar aqui ",
@@ -221,7 +242,9 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         )
         for (prefix in prefixes) {
             if (norm.startsWith(prefix)) {
-                val target = norm.removePrefix(prefix).removeLeadingArticles()
+                val target = norm.removePrefix(prefix)
+                    .removeChatDescriptorFillers()
+                    .removeLeadingArticles()
                 if (target.isNotBlank()) {
                     return plan(
                         AgentAction.SearchInApp(query = target, openMatch = true),
@@ -232,6 +255,39 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
             }
         }
         return null
+    }
+
+    private fun String.removeChatDescriptorFillers(): String {
+        val fillers = listOf(
+            "que inicia por ",
+            "que inicia con ",
+            "que inicie con ",
+            "que empieza por ",
+            "que empieza con ",
+            "que empiece con ",
+            "que comienza por ",
+            "que comienza con ",
+            "que comience con ",
+            "que se llama ",
+            "que se llame ",
+            "que dice ",
+            "que contenga ",
+            "que contiene ",
+            "llamado ",
+            "llamada ",
+            "con nombre ",
+            "con el nombre ",
+            "con la palabra ",
+            "con "
+        )
+        var result = this.trim()
+        for (filler in fillers) {
+            if (result.startsWith(filler)) {
+                result = result.removePrefix(filler).trim()
+                break
+            }
+        }
+        return result
     }
 
     private fun matchGlobalNavigation(norm: String, raw: String): AgentActionPlan? = when {

@@ -116,4 +116,24 @@ class RuleBasedSpanishInterpreterTest {
             interpreter.interpret("dale enviar")?.actions
         )
     }
+
+    @Test
+    fun `parses all real-device WhatsApp phrasing variations including commas and 'que inicia con'`() = runTest {
+        val realUtterances = listOf(
+            "abre WhatsApp luego abre el chat que inicia con amor después escribe hola y cuando esto pase envía el mensaje",
+            "abre WhatsApp después busca un chat que inicia con Amor luego escribe hola y después envía el mensaje",
+            "abre WhatsApp después busca el chat amor luego escribe hola y cuando esto pase envíalo",
+            "abre WhatsApp, busca el chat amor, escribe hola y envialo"
+        )
+
+        for (utterance in realUtterances) {
+            val plan = interpreter.interpret(utterance)
+            assertNotNull("Expected plan for: $utterance", plan)
+            val actions = plan!!.actions
+            assertEquals("Wrong OpenApp for: $utterance", AgentAction.OpenApp("whatsapp"), actions[0])
+            assertEquals("Wrong SearchInApp for: $utterance", AgentAction.SearchInApp("amor", openMatch = true), actions[2])
+            assertEquals("Wrong TypeText for: $utterance", AgentAction.TypeText("hola", submit = false), actions[4])
+            assertEquals("Wrong Send click for: $utterance", AgentAction.ClickElement("enviar", longClick = false), actions[5])
+        }
+    }
 }

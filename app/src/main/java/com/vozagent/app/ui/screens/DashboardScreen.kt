@@ -64,6 +64,7 @@ fun DashboardScreen(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onOpenModelSetup: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -293,6 +294,30 @@ fun DashboardScreen(
                     actionLabel = "Activar",
                     onAction = onOpenAccessibilitySettings
                 )
+
+                if (!runtime.isAccessibilityConnected) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 34.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "¿Bloqueado por permiso restringido? Abre Info de la app → ⋮ → Permitir configuración restringida.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = onOpenAppInfoSettings,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Info app")
+                        }
+                    }
+                }
 
                 ReadinessRow(
                     icon = Icons.Rounded.Notifications,

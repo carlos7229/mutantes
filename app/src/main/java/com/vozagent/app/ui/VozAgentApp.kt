@@ -38,6 +38,7 @@ fun VozAgentApp(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onPickModelZip: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -77,6 +78,7 @@ fun VozAgentApp(
                 onRequestMicPermission = onRequestMicPermission,
                 onRequestNotificationPermission = onRequestNotificationPermission,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onOpenAppInfoSettings = onOpenAppInfoSettings,
                 onOpenModelSetup = { selectedTabIndex = VozTab.SETTINGS.ordinal },
                 modifier = Modifier.padding(innerPadding)
             )
