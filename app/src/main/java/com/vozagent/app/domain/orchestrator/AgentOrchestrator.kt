@@ -272,13 +272,25 @@ class AgentOrchestrator(
 
                 if (!isAwakeForCommand && settings.wakeWordEnabled) {
                     val wakeMatch = wakeWordDetector.detect(text, settings.wakeWord)
-                    if (wakeMatch !is WakeWordMatch.NotMatched) {
-                        val inlineText = (wakeMatch as? WakeWordMatch.TriggeredWithCommand)?.commandText.orEmpty()
-                        _runtime.update {
-                            it.copy(
-                                state = AgentState.ListeningCommand(inlineText, isFollowUpSession = false),
-                                partialTranscript = inlineText
-                            )
+                    when (wakeMatch) {
+                        WakeWordMatch.NotMatched -> Unit
+
+                        WakeWordMatch.TriggeredOnly -> {
+                            isAwakeForCommand = true
+                            speakWithoutEcho("Te escucho")
+                            enterActiveCommandMode(followUp = false)
+                        }
+
+                        is WakeWordMatch.TriggeredWithCommand -> {
+                            _runtime.update {
+                                it.copy(
+                                    state = AgentState.ListeningCommand(
+                                        wakeMatch.commandText,
+                                        isFollowUpSession = false
+                                    ),
+                                    partialTranscript = wakeMatch.commandText
+                                )
+                            }
                         }
                     }
                 } else {

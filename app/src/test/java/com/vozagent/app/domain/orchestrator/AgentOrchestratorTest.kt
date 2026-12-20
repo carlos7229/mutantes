@@ -281,4 +281,28 @@ class AgentOrchestratorTest {
             advanceUntilIdle()
             assertEquals(AgentState.WaitingForWakeWord("hola jarvis"), orchestrator.runtime.value.state)
         }
+
+    @Test
+    fun `partial result wake word activates command mode immediately without waiting for silence`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val engine = FakeSpeechEngine()
+            val tts = RecordingTts()
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = engine,
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = RecordingExecutor(),
+                accessibilityGateway = FakeAccessibilityGateway(),
+                ttsGateway = tts,
+                settingsFlow = MutableStateFlow(AgentSettings(wakeWord = "oye agente", wakeWordEnabled = true))
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+
+            engine.emit(SpeechEvent.PartialResult("oye agente"))
+            assertEquals(AgentState.ListeningCommand("", isFollowUpSession = false), orchestrator.runtime.value.state)
+            assertEquals(ListeningProfile.ACTIVE_COMMAND, engine.profileHistory.last())
+            assertTrue(tts.spoken.contains("Te escucho"))
+        }
 }

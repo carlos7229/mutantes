@@ -21,10 +21,11 @@ import java.io.File
 
 /**
  * Dual-engine coordinator that combines:
- * - **Vosk Offline**: 24/7 beep-free wake-word detection.
+ * - **Vosk Offline (with constrained wake-word grammar)**: 24/7 beep-free, ultra-fast wake-word spotting.
  * - **Android On-Device Neural STT**: High-accuracy Spanish command, chaining & dictation capture.
  *
- * Guarantees strict mutual exclusion on the Android microphone so the two engines never collide.
+ * Guarantees strict mutual exclusion on the Android microphone and automatically reacts to
+ * live settings changes (wake word phrase or engine mode).
  */
 class HybridSpeechEngine(
     scope: CoroutineScope,
@@ -41,7 +42,7 @@ class HybridSpeechEngine(
     override val engineName: String
         get() = when (settingsFlow.value.speechEngineMode) {
             SpeechEngineMode.HYBRID_ON_DEVICE ->
-                if (isOnDeviceSystemAvailable) "Híbrido (Vosk Wake-Word + Android On-Device)" else "Vosk Offline (N-best)"
+                if (isOnDeviceSystemAvailable) "Híbrido (Vosk Wake-Word + Android On-Device)" else "Vosk Offline (Gramática + N-best)"
             SpeechEngineMode.SYSTEM_OFFLINE_ONLY -> onDeviceEngine.engineName
             SpeechEngineMode.VOSK_ONLY -> voskEngine.engineName
         }
@@ -89,6 +90,19 @@ class HybridSpeechEngine(
                 }
             }
         }
+        // Automatically update Vosk wake-word grammar or switch backend if settings change mid-session
+        scope.launch {
+            settingsFlow.collect { settings ->
+                mutex.withLock {
+                    if (!sessionActive) return@withLock
+                    applyVoskGrammarForProfile(desiredProfile, settings)
+                    val target = resolveBackend(desiredProfile)
+                    if (target != activeBackend) {
+                        switchBackendInternal(target)
+                    }
+                }
+            }
+        }
     }
 
     override suspend fun setMutedForTts(muted: Boolean) {
@@ -110,7 +124,6 @@ class HybridSpeechEngine(
         lastModelDir = modelDirectory
         val mode = settingsFlow.value.speechEngineMode
         if (mode == SpeechEngineMode.SYSTEM_OFFLINE_ONLY && isOnDeviceSystemAvailable) {
-            // Still load Vosk silently if directory exists so fallback works seamlessly
             if (modelDirectory.exists()) {
                 voskEngine.loadModel(modelDirectory)
             }
@@ -133,6 +146,7 @@ class HybridSpeechEngine(
 
     override suspend fun startListening(): Result<Unit> = mutex.withLock {
         sessionActive = true
+        applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
         val target = resolveBackend(desiredProfile)
         switchBackendInternal(target)
     }
@@ -140,6 +154,7 @@ class HybridSpeechEngine(
     override suspend fun setListeningProfile(profile: ListeningProfile) {
         mutex.withLock {
             desiredProfile = profile
+            applyVoskGrammarForProfile(profile, settingsFlow.value)
             if (!sessionActive) return
             val target = resolveBackend(profile)
             if (target != activeBackend) {
@@ -166,6 +181,15 @@ class HybridSpeechEngine(
         onDeviceEngine.release()
         _isListening.value = false
         _isModelLoaded.value = false
+    }
+
+    private suspend fun applyVoskGrammarForProfile(profile: ListeningProfile, settings: AgentSettings) {
+        val grammarWakeWord = if (profile == ListeningProfile.PASSIVE_WAKE_WORD && settings.wakeWordEnabled) {
+            settings.wakeWord
+        } else {
+            null
+        }
+        voskEngine.configureWakeWordGrammar(grammarWakeWord)
     }
 
     private fun resolveBackend(profile: ListeningProfile): ActiveBackend {
@@ -202,7 +226,6 @@ class HybridSpeechEngine(
             return Result.failure(IllegalStateException("No hay ningún motor de reconocimiento de voz disponible."))
         }
 
-        // Release current mic holder before starting the other backend
         if (activeBackend == ActiveBackend.VOSK && target != ActiveBackend.VOSK) {
             activeBackend = ActiveBackend.NONE
             voskEngine.stopListening()

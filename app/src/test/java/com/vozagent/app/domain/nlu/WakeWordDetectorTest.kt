@@ -30,4 +30,14 @@ class WakeWordDetectorTest {
         val result = detector.detect("buenos dias como estas", "oye agente")
         assertEquals(WakeWordMatch.NotMatched, result)
     }
+
+    @Test
+    fun `tolerates common Spanish ASR variations like oye gente and oye la gente while preserving commas`() {
+        assertEquals(WakeWordMatch.TriggeredOnly, detector.detect("oye gente", "oye agente"))
+        assertEquals(WakeWordMatch.TriggeredOnly, detector.detect("oye la gente", "oye agente"))
+        assertEquals(
+            WakeWordMatch.TriggeredWithCommand("abre WhatsApp, busca el chat amor"),
+            detector.detect("Oye agente, abre WhatsApp, busca el chat amor", "oye agente")
+        )
+    }
 }
