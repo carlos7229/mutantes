@@ -1029,6 +1029,11 @@ class AgentOrchestrator(
                         source = com.vozagent.app.domain.memory.TrainingExampleSource.SUCCESSFUL_EXECUTION
                     )
                 )
+                actions.firstOrNull()?.let { firstAct ->
+                    com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.mapActionToIntent(firstAct)
+                }?.let { intent ->
+                    embeddedClassifier?.reinforceExample(utterance, intent, learningRate = 0.10)
+                }
             }
         }
 

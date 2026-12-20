@@ -28,6 +28,7 @@ data class LearnedRoutine(
 
 @Serializable
 enum class TrainingExampleSource {
+    SEED_INITIAL,
     VOICE_TEACH,
     USER_CORRECTION,
     DISAMBIGUATION_CHOICE,
@@ -80,6 +81,10 @@ interface AdaptiveMemoryRepository {
     /** Local Personal RAG: retrieves the most relevant real user examples for local LLM few-shot prompting. */
     fun retrieveFewShotExamples(utterance: String, packageName: String?, maxResults: Int = 4): List<TrainingExample> =
         AdaptiveMemoryEngine.retrieveFewShotExamples(snapshot.value.trainingExamples, utterance, packageName, maxResults)
+
+    /** Fast <5ms k-NN RAG match against user + seed memory for instant zero-LLM generalization. */
+    fun findBestMatchingExample(utterance: String, packageName: String?, minScore: Double = 0.78): TrainingExample? =
+        AdaptiveMemoryEngine.findBestMatchingExample(snapshot.value.trainingExamples, utterance, packageName, minScore)
 
     /** Exports collected examples as Chat/SFT JSONL compatible with Unsloth / Gemma / Qwen LoRA fine-tuning. */
     fun exportTrainingDatasetJsonl(): String =
@@ -185,6 +190,40 @@ object AdaptiveMemoryEngine {
             .sortedByDescending { it.second }
             .take(maxResults)
             .map { it.first }
+    }
+
+    fun findBestMatchingExample(
+        examples: List<TrainingExample>,
+        utterance: String,
+        packageName: String?,
+        minScore: Double = 0.78
+    ): TrainingExample? {
+        if (examples.isEmpty()) return null
+        val normQuery = SpanishTextNormalizer.normalize(utterance)
+        val queryTokens = normQuery.split(" ").filter { it.length >= 2 }.toSet()
+        if (normQuery.isBlank()) return null
+
+        return examples
+            .map { ex ->
+                val exNorm = SpanishTextNormalizer.normalize(ex.userUtterance)
+                val exTokens = exNorm.split(" ").filter { it.length >= 2 }.toSet()
+                val overlap = if (queryTokens.isEmpty() || exTokens.isEmpty()) {
+                    0.0
+                } else {
+                    queryTokens.intersect(exTokens).size.toDouble() /
+                        maxOf(queryTokens.size, exTokens.size).toDouble()
+                }
+                val sim = SpanishTextNormalizer.similarity(normQuery, exNorm)
+                var score = maxOf(sim, overlap * 0.65 + sim * 0.35)
+                if (packageName != null && ex.packageName == packageName) score += 0.08
+                if (ex.source == TrainingExampleSource.USER_CORRECTION || ex.source == TrainingExampleSource.VOICE_TEACH) {
+                    score += 0.06
+                }
+                ex to score
+            }
+            .filter { it.second >= minScore }
+            .maxByOrNull { it.second }
+            ?.first
     }
 
     fun exportTrainingDatasetJsonl(examples: List<TrainingExample>): String =

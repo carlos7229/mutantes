@@ -125,6 +125,36 @@ class EmbeddedIntentClassifier(
                 )
             }
 
+            "OPEN_AND_SEARCH" -> {
+                val match = Regex(
+                    """^(?:abre|abrir|metete a|entra a|ve a|pon)\s+(.+?)\s+(?:y\s+)?(?:busca|buscar|ubica|abre el chat de|abre el chat|pon)\s+(.+)$""",
+                    RegexOption.IGNORE_CASE
+                ).find(norm) ?: return null
+                val app = match.groupValues[1]
+                    .removePrefix("el ")
+                    .removePrefix("la ")
+                    .trim()
+                val rawTarget = match.groupValues[2]
+                    .removePrefix("el chat de ")
+                    .removePrefix("el chat ")
+                    .removePrefix("chat de ")
+                    .removePrefix("chat ")
+                    .removePrefix("a ")
+                    .trim()
+                if (app.length < 2 || rawTarget.length < 2) return null
+                AgentActionPlan(
+                    actions = listOf(
+                        AgentAction.OpenApp(app),
+                        AgentAction.WaitForUi(1600L, "Esperando $app"),
+                        AgentAction.SearchInApp(query = rawTarget, openMatch = true)
+                    ),
+                    source = InterpretationSource.EMBEDDED_ML,
+                    confidence = confFloat,
+                    summary = "Abrir $app y buscar «$rawTarget» (ML local)",
+                    rawUtterance = utterance
+                )
+            }
+
             "SEARCH_IN_APP" -> {
                 val query = extractTargetSlot(
                     utterance,

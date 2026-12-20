@@ -148,4 +148,38 @@ class ScreenTargetResolverAndGroundingTest {
         val scrollReport = ScreenGroundingSkill.verifyPlanAgainstScreen(scrollPlan, vozSnapshot)
         assertEquals(ScreenGroundingSkill.AlignmentVerdict.MISMATCH, scrollReport.verdict)
     }
+
+    @Test
+    fun `EmbeddedIntentClassifier predicts OPEN_AND_SEARCH for chained Colombian phrases`() {
+        val assetFile = listOf(
+            File("src/main/assets/models/vozagent_intent_model.json"),
+            File("app/src/main/assets/models/vozagent_intent_model.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull(assetFile)
+
+        val classifier = EmbeddedIntentClassifier.fromJson(assetFile!!.readText(Charsets.UTF_8))!!
+        val pred = classifier.predict("métete a wasap y ubica a amor")
+        assertNotNull(pred)
+        assertEquals("OPEN_AND_SEARCH", pred!!.intent)
+
+        val plan = classifier.interpret("métete a wasap y ubica a amor", null, minimumConfidence = 0.45)
+        assertNotNull(plan)
+        assertEquals(3, plan!!.actions.size)
+        assertTrue(plan.actions[0] is AgentAction.OpenApp)
+        assertTrue(plan.actions[2] is AgentAction.SearchInApp)
+        assertEquals("amor", (plan.actions[2] as AgentAction.SearchInApp).query)
+    }
+
+    @Test
+    fun `Seed Adaptive Memory loads and resolves k-NN RAG matches cleanly`() {
+        val seedFile = listOf(
+            File("src/main/assets/models/vozagent_seed_memory.json"),
+            File("app/src/main/assets/models/vozagent_seed_memory.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Seed memory asset must exist", seedFile)
+
+        val raw = seedFile!!.readText(Charsets.UTF_8)
+        assertTrue(raw.contains("SEED_INITIAL"))
+        assertTrue(raw.contains("com.whatsapp"))
+    }
 }

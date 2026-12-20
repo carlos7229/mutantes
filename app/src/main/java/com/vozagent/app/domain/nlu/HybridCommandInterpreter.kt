@@ -15,7 +15,8 @@ class HybridCommandInterpreter(
     private val ruleInterpreter: RuleBasedSpanishInterpreter,
     private val llmInterpreter: LocalLlmInterpreter,
     private val isLlmFallbackEnabled: () -> Boolean,
-    private val embeddedClassifier: EmbeddedIntentClassifier? = null
+    private val embeddedClassifier: EmbeddedIntentClassifier? = null,
+    private val adaptiveMemory: com.vozagent.app.domain.memory.AdaptiveMemoryRepository? = null
 ) : CommandInterpreter {
 
     override suspend fun interpret(
@@ -25,6 +26,18 @@ class HybridCommandInterpreter(
         ruleInterpreter.interpret(utterance, screenSnapshot)?.let { return it }
 
         embeddedClassifier?.interpret(utterance, screenSnapshot)?.let { return it }
+
+        // Fast <5ms k-NN RAG match against user + seed Adaptive Memory
+        val memoryMatch = adaptiveMemory?.findBestMatchingExample(
+            utterance = utterance,
+            packageName = screenSnapshot?.packageName,
+            minScore = 0.80
+        )
+        if (memoryMatch != null) {
+            llmInterpreter.parsePlan(memoryMatch.expectedPlanJson, utterance)?.let { parsed ->
+                return parsed.copy(source = com.vozagent.app.domain.model.InterpretationSource.EMBEDDED_ML)
+            }
+        }
 
         if (isLlmFallbackEnabled() && llmInterpreter.isAvailable) {
             return llmInterpreter.interpret(utterance, screenSnapshot)

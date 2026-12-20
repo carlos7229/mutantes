@@ -140,13 +140,68 @@ class FileAdaptiveMemoryRepository(
         }
     }
 
-    private fun loadFromDiskSafe(): AdaptiveMemorySnapshot = runCatching {
-        val file = storageFile
-        if (!file.exists()) return AdaptiveMemorySnapshot()
-        json.decodeFromString<AdaptiveMemorySnapshot>(file.readText(Charsets.UTF_8))
-    }.getOrDefault(AdaptiveMemorySnapshot())
+    private fun loadFromDiskSafe(): AdaptiveMemorySnapshot {
+        val diskSnapshot = runCatching {
+            val file = storageFile
+            if (!file.exists()) {
+                AdaptiveMemorySnapshot()
+            } else {
+                json.decodeFromString<AdaptiveMemorySnapshot>(file.readText(Charsets.UTF_8))
+            }
+        }.getOrDefault(AdaptiveMemorySnapshot())
+
+        val hasSeed = diskSnapshot.trainingExamples.any {
+            it.source == com.vozagent.app.domain.memory.TrainingExampleSource.SEED_INITIAL
+        }
+        if (hasSeed) return diskSnapshot
+
+        val seedExamples = loadSeedExamplesSafe()
+        if (seedExamples.isEmpty()) return diskSnapshot
+
+        // Keep user's own examples first, append seed examples up to MAX_EXAMPLES
+        val existingKeys = diskSnapshot.trainingExamples.mapTo(HashSet()) {
+            SpanishTextNormalizer.normalize(it.userUtterance) to it.packageName
+        }
+        val missingSeeds = seedExamples.filterNot {
+            (SpanishTextNormalizer.normalize(it.userUtterance) to it.packageName) in existingKeys
+        }
+        return diskSnapshot.copy(
+            trainingExamples = (diskSnapshot.trainingExamples + missingSeeds).take(MAX_EXAMPLES)
+        )
+    }
+
+    private fun loadSeedExamplesSafe(): List<TrainingExample> = runCatching {
+        val raw = context.assets.open(SEED_ASSET_PATH).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val arr = kotlinx.serialization.json.Json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonArray
+            ?: return emptyList()
+        arr.mapNotNull { elem ->
+            val obj = elem as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+            val id = obj["id"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: return@mapNotNull null
+            val ts = obj["timestampMs"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() } ?: 0L
+            val pkg = obj["packageName"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            val appName = obj["appDisplayName"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: ""
+            val nodes = (obj["visibleNodes"] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                .orEmpty()
+            val utt = obj["userUtterance"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: return@mapNotNull null
+            val sum = obj["expectedSummary"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: ""
+            val planJson = obj["expectedPlanJson"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: return@mapNotNull null
+            TrainingExample(
+                id = id,
+                timestampMs = ts,
+                packageName = pkg,
+                appDisplayName = appName,
+                visibleNodes = nodes,
+                userUtterance = utt,
+                expectedSummary = sum,
+                expectedPlanJson = planJson,
+                source = com.vozagent.app.domain.memory.TrainingExampleSource.SEED_INITIAL
+            )
+        }
+    }.getOrDefault(emptyList())
 
     companion object {
+        private const val SEED_ASSET_PATH = "models/vozagent_seed_memory.json"
         private const val MAX_ALIASES = 100
         private const val MAX_ROUTINES = 100
         private const val MAX_EXAMPLES = 500

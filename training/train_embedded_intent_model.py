@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 
 INTENTS = [
     "OPEN_APP",
+    "OPEN_AND_SEARCH",
     "SEARCH_IN_APP",
     "CLICK_ELEMENT",
     "TYPE_TEXT",
@@ -353,6 +354,27 @@ BASE_DATASET = [
     ("llama a mi esposa", "CALL_CONTACT"),
     ("listo muchas gracias", "END_SESSION"),
     ("eso es todo gracias", "END_SESSION"),
+
+    # OPEN_AND_SEARCH (chained open app + search/chat)
+    ("abre whatsapp y busca el chat amor", "OPEN_AND_SEARCH"),
+    ("abre whatsapp y busca a alan hijo", "OPEN_AND_SEARCH"),
+    ("abre guasap y busca a mama", "OPEN_AND_SEARCH"),
+    ("metete a wasap y ubica a amor", "OPEN_AND_SEARCH"),
+    ("entra a whatsapp y busca el chat de carlos", "OPEN_AND_SEARCH"),
+    ("abre youtube y busca recetas de pasta", "OPEN_AND_SEARCH"),
+    ("metete a youtube y pon musica relajante", "OPEN_AND_SEARCH"),
+    ("entra a youtube y busca noticias de colombia", "OPEN_AND_SEARCH"),
+    ("abre spotify y busca shakira", "OPEN_AND_SEARCH"),
+    ("abre telegram y busca a juan", "OPEN_AND_SEARCH"),
+    ("abre instagram y busca a maria", "OPEN_AND_SEARCH"),
+    ("entra a messenger y busca a laura", "OPEN_AND_SEARCH"),
+    ("abre contactos y busca a pedro", "OPEN_AND_SEARCH"),
+    ("abre gmail y busca factura", "OPEN_AND_SEARCH"),
+    ("abre ajustes y busca bluetooth", "OPEN_AND_SEARCH"),
+    ("ve a whatsapp y abre el chat de papa", "OPEN_AND_SEARCH"),
+    ("pon youtube y busca videos de cocina", "OPEN_AND_SEARCH"),
+    ("abre whatsapp busca el chat amor", "OPEN_AND_SEARCH"),
+    ("abre youtube busca musica", "OPEN_AND_SEARCH"),
 ]
 
 

@@ -76,6 +76,47 @@ class AppContainer(private val appContext: Context) {
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
             .let { com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.fromJson(it) }
+    }.getOrNull()?.also { classifier ->
+        // Replay persisted user corrections & successful executions so on-device ML learning survives restarts!
+        adaptiveMemoryRepository.snapshot.value.trainingExamples
+            .asReversed()
+            .filter { it.source != com.vozagent.app.domain.memory.TrainingExampleSource.SEED_INITIAL }
+            .forEach { ex ->
+                localLlmInterpreterPlaceholderParseIntent(ex.expectedPlanJson)?.let { intent ->
+                    val lr = if (ex.source == com.vozagent.app.domain.memory.TrainingExampleSource.USER_CORRECTION) 0.28 else 0.10
+                    classifier.reinforceExample(ex.userUtterance, intent, learningRate = lr)
+                }
+            }
+    }
+
+    private fun localLlmInterpreterPlaceholderParseIntent(planJson: String): String? = runCatching {
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(planJson) as? kotlinx.serialization.json.JsonObject
+            ?: return null
+        val actions = root["actions"] as? kotlinx.serialization.json.JsonArray ?: return null
+        val first = actions.firstOrNull() as? kotlinx.serialization.json.JsonObject ?: return null
+        val type = (first["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return null
+        when (type) {
+            "open_app" -> "OPEN_APP"
+            "search_in_app" -> "SEARCH_IN_APP"
+            "click" -> {
+                val target = (first["target"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                if (target.equals("enviar", ignoreCase = true)) "SEND_MESSAGE" else "CLICK_ELEMENT"
+            }
+            "type" -> "TYPE_TEXT"
+            "scroll" -> {
+                val dir = (first["direction"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                if (dir.equals("UP", ignoreCase = true)) "SCROLL_UP" else "SCROLL_DOWN"
+            }
+            "global_nav" -> {
+                val nav = (first["nav"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                if (nav.equals("HOME", ignoreCase = true)) "NAV_HOME" else "NAV_BACK"
+            }
+            "read_screen" -> "READ_SCREEN"
+            "web_search" -> "WEB_SEARCH"
+            "dial" -> "CALL_CONTACT"
+            "ask_user" -> "ASK_CLARIFICATION"
+            else -> null
+        }
     }.getOrNull()
 
     private var orchestratorRef: AgentOrchestrator? = null
@@ -90,7 +131,8 @@ class AppContainer(private val appContext: Context) {
         ruleInterpreter = ruleInterpreter,
         llmInterpreter = localLlmInterpreter,
         isLlmFallbackEnabled = { settingsRepository.settings.value.localLlmFallbackEnabled },
-        embeddedClassifier = embeddedIntentClassifier
+        embeddedClassifier = embeddedIntentClassifier,
+        adaptiveMemory = adaptiveMemoryRepository
     )
 
     val actionExecutor: DeviceActionExecutor = AndroidDeviceActionExecutor(
