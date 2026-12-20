@@ -31,7 +31,6 @@ class AgentSettingsRepository(
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
         val TTS_FEEDBACK_ENABLED = booleanPreferencesKey("tts_feedback_enabled")
         val LOCAL_LLM_FALLBACK_ENABLED = booleanPreferencesKey("local_llm_fallback_enabled")
-        val FLOATING_OVERLAY_ENABLED = booleanPreferencesKey("floating_overlay_enabled")
         val COMMAND_WINDOW_SECONDS = intPreferencesKey("command_window_seconds")
     }
 
@@ -43,7 +42,6 @@ class AgentSettingsRepository(
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
                 ttsFeedbackEnabled = prefs[Keys.TTS_FEEDBACK_ENABLED] ?: true,
                 localLlmFallbackEnabled = prefs[Keys.LOCAL_LLM_FALLBACK_ENABLED] ?: true,
-                floatingOverlayEnabled = prefs[Keys.FLOATING_OVERLAY_ENABLED] ?: false,
                 activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 8).coerceIn(3, 30)
             )
         }
@@ -69,10 +67,6 @@ class AgentSettingsRepository(
 
     suspend fun setLocalLlmFallbackEnabled(enabled: Boolean) {
         context.agentSettingsDataStore.edit { it[Keys.LOCAL_LLM_FALLBACK_ENABLED] = enabled }
-    }
-
-    suspend fun setFloatingOverlayEnabled(enabled: Boolean) {
-        context.agentSettingsDataStore.edit { it[Keys.FLOATING_OVERLAY_ENABLED] = enabled }
     }
 
     suspend fun setActiveCommandWindowSeconds(seconds: Int) {

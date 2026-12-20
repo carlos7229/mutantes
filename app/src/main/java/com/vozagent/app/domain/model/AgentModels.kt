@@ -179,7 +179,6 @@ data class AgentSettings(
     val wakeWordEnabled: Boolean = true,
     val ttsFeedbackEnabled: Boolean = true,
     val localLlmFallbackEnabled: Boolean = true,
-    val floatingOverlayEnabled: Boolean = false,
     val activeCommandWindowSeconds: Int = 8
 ) {
     companion object {

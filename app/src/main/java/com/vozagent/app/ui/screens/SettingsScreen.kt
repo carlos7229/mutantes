@@ -13,10 +13,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,17 +48,15 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     uiState: VozAgentUiState,
-    onDownloadSpanishModel: () -> Unit,
+    onPrepareBundledModel: () -> Unit,
     onPickLocalModelZip: () -> Unit,
     onDeleteModel: () -> Unit,
     onUpdateWakeWord: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onToggleLlmFallback: (Boolean) -> Unit,
-    onToggleOverlay: (Boolean) -> Unit,
     onCommandWindowChanged: (Int) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenOverlaySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
@@ -76,7 +74,7 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineMedium
         )
 
-        // 1. Offline Vosk Spanish Model Card
+        // 1. Offline Vosk Spanish Model Card (100% air-gapped — NO INTERNET permission)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -91,27 +89,26 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = "Modelo recomendado: ${VoskModelManager.SPANISH_MODEL_NAME} (~39 MB). Una vez instalado, VozAgent funciona 100% sin Internet ni servicios de Google.",
+                    text = "VozAgent no solicita permiso de Internet. Usa el modelo integrado (${VoskModelManager.SPANISH_MODEL_NAME}) o importa cualquier modelo Vosk en formato .zip desde tu dispositivo.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 when (val status = uiState.modelStatus) {
-                    is ModelStatus.Downloading -> {
+                    is ModelStatus.Preparing -> {
                         Text(
                             text = "${status.stage} (${status.progressPercent}%)",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
                         LinearProgressIndicator(
-                            progress = { status.progressPercent / 100f },
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
 
                     is ModelStatus.Installed -> {
                         Text(
-                            text = "Instalado en almacenamiento privado (${status.sizeMb} MB).",
+                            text = "Instalado y listo 100% offline (${status.sizeMb} MB).",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.secondary
@@ -123,7 +120,7 @@ fun SettingsScreen(
                             ) {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Cambiar ZIP")
+                                Text("Importar ZIP")
                             }
                             OutlinedButton(
                                 onClick = onDeleteModel,
@@ -144,14 +141,16 @@ fun SettingsScreen(
                                 color = RoseError
                             )
                         }
-                        Button(
-                            onClick = onDownloadSpanishModel,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Rounded.CloudDownload, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Descargar modelo español (~39 MB)")
+                        if (uiState.hasBundledModel) {
+                            Button(
+                                onClick = onPrepareBundledModel,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.Restore, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Instalar modelo español integrado (offline)")
+                            }
                         }
                         OutlinedButton(
                             onClick = onPickLocalModelZip,
@@ -160,7 +159,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Importar ZIP desde el dispositivo (offline)")
+                            Text("Importar ZIP desde el dispositivo")
                         }
                     }
                 }
@@ -220,7 +219,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Feedback, Overlay & Hybrid LLM Settings
+        // 3. Feedback & Hybrid LLM Settings
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -231,7 +230,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Respuesta, Overlay y Motor Híbrido",
+                    text = "Respuesta, Acceso Rápido y Motor Híbrido",
                     style = MaterialTheme.typography.titleMedium
                 )
 
@@ -240,23 +239,6 @@ fun SettingsScreen(
                     subtitle = "VozAgent responde en voz alta con el motor TTS del dispositivo",
                     checked = settings.ttsFeedbackEnabled,
                     onCheckedChange = onToggleTts
-                )
-
-                SettingSwitchRow(
-                    title = "Burbuja flotante sobre otras apps",
-                    subtitle = if (uiState.readiness.hasOverlayPermission) {
-                        "Muestra un botón flotante al escuchar"
-                    } else {
-                        "Requiere permiso de superposición"
-                    },
-                    checked = settings.floatingOverlayEnabled,
-                    onCheckedChange = { enabled ->
-                        if (enabled && !uiState.readiness.hasOverlayPermission) {
-                            onOpenOverlaySettings()
-                        } else {
-                            onToggleOverlay(enabled)
-                        }
-                    }
                 )
 
                 SettingSwitchRow(
@@ -274,7 +256,7 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Implementa LlmInferenceProvider (MediaPipe GenAI o llama.cpp) en AppContainer para activar planes multipaso con lenguaje natural libre.",
+                        text = "Puedes añadir el botón de VozAgent al panel de Ajustes Rápidos de Android para encender o apagar la escucha desde cualquier app sin permisos de superposición.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

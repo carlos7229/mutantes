@@ -65,6 +65,21 @@ class AgentOrchestrator(
                 _runtime.update { it.copy(isAccessibilityConnected = connected) }
             }
         }
+        scope.launch {
+            settingsFlow.collect { settings ->
+                if (_runtime.value.isServiceRunning) {
+                    val currentState = _runtime.value.state
+                    if (currentState is AgentState.WaitingForWakeWord || currentState is AgentState.ListeningCommand) {
+                        if (!settings.wakeWordEnabled) {
+                            isAwakeForCommand = true
+                            _runtime.update { it.copy(state = AgentState.ListeningCommand(it.partialTranscript)) }
+                        } else if (!isAwakeForCommand) {
+                            _runtime.update { it.copy(state = AgentState.WaitingForWakeWord(settings.wakeWord)) }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**

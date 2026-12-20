@@ -5,11 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.vozagent.app.MainActivity
@@ -24,23 +26,15 @@ import kotlinx.coroutines.launch
 
 /**
  * Android 14/15 compliant microphone ForegroundService keeping the local Vosk engine alive
- * while the user navigates across other apps.
+ * while the user navigates across other apps (100% offline, no overlay permission needed).
  */
 class VozListeningService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var floatingOverlay: FloatingAssistantOverlay? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        floatingOverlay = FloatingAssistantOverlay(
-            context = this,
-            onTapOrb = {
-                val app = application as VozAgentApplication
-                app.container.orchestrator.triggerManualCommandWindow()
-            }
-        )
         observeAgentState()
     }
 
@@ -52,7 +46,7 @@ class VozListeningService : Service() {
             ACTION_STOP -> {
                 serviceScope.launch {
                     container.orchestrator.stopVoiceSession()
-                    floatingOverlay?.hide()
+                    requestQuickTileRefresh()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -65,23 +59,24 @@ class VozListeningService : Service() {
             }
 
             else -> {
-                promoteToForeground("Iniciando motor local Vosk...")
+                promoteToForeground("Preparando motor local Vosk...")
                 serviceScope.launch {
-                    val modelDir = container.modelManager.findInstalledModelDir()
+                    val modelDir = container.modelManager.ensureBundledModelInstalled().getOrNull()
+                        ?: container.modelManager.findInstalledModelDir()
+
                     if (modelDir == null) {
-                        updateNotification("Modelo Vosk no instalado. Abre VozAgent para configurarlo.")
+                        updateNotification("Modelo Vosk no instalado. Importa el ZIP en Ajustes.")
                         stopSelf()
                         return@launch
                     }
 
                     val result = container.orchestrator.startVoiceSession(modelDir)
+                    requestQuickTileRefresh()
                     if (result.isFailure) {
                         updateNotification(
                             result.exceptionOrNull()?.message ?: "Error al iniciar escucha local"
                         )
                         stopSelf()
-                    } else if (container.settingsRepository.settings.value.floatingOverlayEnabled) {
-                        floatingOverlay?.show()
                     }
                 }
             }
@@ -90,11 +85,11 @@ class VozListeningService : Service() {
     }
 
     override fun onDestroy() {
-        floatingOverlay?.hide()
         val app = application as VozAgentApplication
         app.container.applicationScope.launch {
             app.container.orchestrator.stopVoiceSession()
         }
+        requestQuickTileRefresh()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -110,7 +105,7 @@ class VozListeningService : Service() {
                 val text = when (val st = snapshot.state) {
                     AgentState.Idle -> "En espera"
                     is AgentState.LoadingModel -> st.message
-                    is AgentState.WaitingForWakeWord -> "Esperando \"${st.wakeWord}\" (100% local)"
+                    is AgentState.WaitingForWakeWord -> "Esperando \"${st.wakeWord}\" (100% offline)"
                     is AgentState.ListeningCommand ->
                         if (st.partialText.isBlank()) "Escuchando comando..." else "«${st.partialText}»"
                     is AgentState.Processing -> "Interpretando: ${st.utterance}"
@@ -119,14 +114,17 @@ class VozListeningService : Service() {
                 }
                 if (snapshot.isServiceRunning) {
                     updateNotification(text)
-                    if (container.settingsRepository.settings.value.floatingOverlayEnabled) {
-                        floatingOverlay?.show()
-                        floatingOverlay?.updateState(snapshot.state)
-                    } else {
-                        floatingOverlay?.hide()
-                    }
                 }
             }
+        }
+    }
+
+    private fun requestQuickTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, VozQuickSettingsTileService::class.java)
+            )
         }
     }
 
@@ -171,7 +169,7 @@ class VozListeningService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("VozAgent activo")
+            .setContentTitle("VozAgent activo (offline)")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

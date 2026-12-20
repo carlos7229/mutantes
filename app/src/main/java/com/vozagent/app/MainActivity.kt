@@ -61,13 +61,6 @@ class MainActivity : ComponentActivity() {
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     },
-                    onOpenOverlaySettings = {
-                        val intent = Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:$packageName")
-                        )
-                        startActivity(intent)
-                    },
                     onPickModelZip = {
                         pickModelZipLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                     }

@@ -18,7 +18,6 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DownloadForOffline
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -65,7 +64,6 @@ fun DashboardScreen(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenOverlaySettings: () -> Unit,
     onOpenModelSetup: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -92,7 +90,7 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "Asistente 100% local · Sin root",
+                    text = "100% offline · Sin Internet · Sin root",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -101,7 +99,11 @@ fun DashboardScreen(
                 onClick = onOpenModelSetup,
                 label = {
                     Text(
-                        if (uiState.modelStatus is ModelStatus.Installed) "Vosk ES Listo" else "Sin Modelo"
+                        when (uiState.modelStatus) {
+                            is ModelStatus.Installed -> "Vosk ES Listo"
+                            is ModelStatus.Preparing -> "Preparando..."
+                            else -> "Sin Modelo"
+                        }
                     )
                 },
                 leadingIcon = {
@@ -201,7 +203,7 @@ fun DashboardScreen(
             }
         }
 
-        // Quick Text Command Sandbox (tests Hybrid NLU + AccessibilityService immediately)
+        // Quick Text Command Sandbox
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -242,7 +244,7 @@ fun DashboardScreen(
             }
         }
 
-        // Non-root Permissions & Local Engine Checklist
+        // Minimal Non-root Permissions Checklist (NO INTERNET, NO OVERLAY)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -253,7 +255,7 @@ fun DashboardScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Estado del sistema (sin root)",
+                    text = "Estado del sistema (sin root · sin red)",
                     style = MaterialTheme.typography.titleMedium
                 )
 
@@ -270,13 +272,13 @@ fun DashboardScreen(
                     icon = Icons.Rounded.DownloadForOffline,
                     title = "Modelo offline Vosk (ES)",
                     subtitle = when (val st = uiState.modelStatus) {
-                        is ModelStatus.Installed -> "Instalado (${st.sizeMb} MB, 100% offline)"
-                        is ModelStatus.Downloading -> "${st.stage} (${st.progressPercent}%)"
+                        is ModelStatus.Installed -> "Listo en almacenamiento privado (${st.sizeMb} MB)"
+                        is ModelStatus.Preparing -> "${st.stage} (${st.progressPercent}%)"
                         is ModelStatus.Error -> st.message
-                        ModelStatus.NotInstalled -> "Descarga o importa ZIP en Ajustes"
+                        ModelStatus.NotInstalled -> "Importa ZIP o restaura modelo integrado en Ajustes"
                     },
                     ready = uiState.modelStatus is ModelStatus.Installed,
-                    actionLabel = "Configurar",
+                    actionLabel = "Ajustes",
                     onAction = onOpenModelSetup
                 )
 
@@ -291,20 +293,11 @@ fun DashboardScreen(
 
                 ReadinessRow(
                     icon = Icons.Rounded.Notifications,
-                    title = "Notificación en primer plano",
-                    subtitle = "Mantiene escucha activa en Android 13+",
+                    title = "Notificación y Acceso Rápido",
+                    subtitle = "Control desde notificaciones o panel de Ajustes Rápidos",
                     ready = uiState.readiness.hasNotificationPermission,
                     actionLabel = "Permitir",
                     onAction = onRequestNotificationPermission
-                )
-
-                ReadinessRow(
-                    icon = Icons.Rounded.Layers,
-                    title = "Burbuja flotante (opcional)",
-                    subtitle = "Botón rápido sobre cualquier app",
-                    ready = uiState.readiness.hasOverlayPermission,
-                    actionLabel = "Ajustes",
-                    onAction = onOpenOverlaySettings
                 )
             }
         }

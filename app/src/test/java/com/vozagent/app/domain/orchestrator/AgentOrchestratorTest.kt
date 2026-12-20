@@ -150,4 +150,27 @@ class AgentOrchestratorTest {
         )
         assertEquals(2, orchestrator.runtime.value.history.size)
     }
+
+    @Test
+    fun `updating wake word refreshes WaitingForWakeWord state immediately`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val settings = MutableStateFlow(AgentSettings(wakeWord = "oye agente", wakeWordEnabled = true))
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = FakeSpeechEngine(),
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = RecordingExecutor(),
+                accessibilityGateway = FakeAccessibilityGateway(),
+                ttsGateway = RecordingTts(),
+                settingsFlow = settings
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            advanceUntilIdle()
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+
+            settings.value = settings.value.copy(wakeWord = "hola jarvis")
+            advanceUntilIdle()
+            assertEquals(AgentState.WaitingForWakeWord("hola jarvis"), orchestrator.runtime.value.state)
+        }
 }

@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -24,14 +23,14 @@ import kotlinx.coroutines.launch
 
 data class SystemReadiness(
     val hasMicrophonePermission: Boolean = false,
-    val hasNotificationPermission: Boolean = true,
-    val hasOverlayPermission: Boolean = false
+    val hasNotificationPermission: Boolean = true
 )
 
 data class VozAgentUiState(
     val runtime: AgentRuntimeSnapshot = AgentRuntimeSnapshot(),
     val settings: AgentSettings = AgentSettings(),
     val modelStatus: ModelStatus = ModelStatus.NotInstalled,
+    val hasBundledModel: Boolean = false,
     val readiness: SystemReadiness = SystemReadiness(),
     val transientMessage: String? = null
 )
@@ -43,6 +42,7 @@ class VozAgentViewModel(
 
     private val readinessFlow = MutableStateFlow(readSystemReadiness())
     private val transientMessageFlow = MutableStateFlow<String?>(null)
+    private val hasBundled = container.modelManager.hasBundledSpanishModel()
 
     val uiState: StateFlow<VozAgentUiState> = combine(
         container.orchestrator.runtime,
@@ -55,6 +55,7 @@ class VozAgentViewModel(
             runtime = runtime,
             settings = settings,
             modelStatus = modelStatus,
+            hasBundledModel = hasBundled,
             readiness = readiness,
             transientMessage = message
         )
@@ -63,9 +64,16 @@ class VozAgentViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = VozAgentUiState(
             modelStatus = container.modelManager.status.value,
+            hasBundledModel = hasBundled,
             readiness = readSystemReadiness()
         )
     )
+
+    init {
+        if (container.modelManager.findInstalledModelDir() == null && hasBundled) {
+            prepareBundledSpanishModel()
+        }
+    }
 
     fun refreshSystemStatus() {
         readinessFlow.value = readSystemReadiness()
@@ -83,8 +91,8 @@ class VozAgentViewModel(
             transientMessageFlow.value = "Concede el permiso de micrófono para iniciar la escucha local."
             return
         }
-        if (container.modelManager.findInstalledModelDir() == null) {
-            transientMessageFlow.value = "Instala primero el modelo español Vosk en la pestaña Ajustes."
+        if (container.modelManager.findInstalledModelDir() == null && !hasBundled) {
+            transientMessageFlow.value = "Importa un archivo ZIP de modelo español Vosk en Ajustes."
             return
         }
         VozListeningService.start(appContext)
@@ -109,13 +117,12 @@ class VozAgentViewModel(
         }
     }
 
-    fun downloadDefaultSpanishModel() {
+    fun prepareBundledSpanishModel() {
         viewModelScope.launch {
-            val result = container.modelManager.downloadDefaultSpanishModel()
-            transientMessageFlow.value = if (result.isSuccess) {
-                "Modelo español Vosk instalado y listo 100% offline."
-            } else {
-                result.exceptionOrNull()?.message ?: "No se pudo descargar el modelo."
+            val result = container.modelManager.ensureBundledModelInstalled()
+            if (result.isFailure) {
+                transientMessageFlow.value = result.exceptionOrNull()?.message
+                    ?: "No se pudo preparar el modelo offline."
             }
         }
     }
@@ -158,10 +165,6 @@ class VozAgentViewModel(
         viewModelScope.launch { container.settingsRepository.setLocalLlmFallbackEnabled(enabled) }
     }
 
-    fun setFloatingOverlayEnabled(enabled: Boolean) {
-        viewModelScope.launch { container.settingsRepository.setFloatingOverlayEnabled(enabled) }
-    }
-
     fun setCommandWindowSeconds(seconds: Int) {
         viewModelScope.launch { container.settingsRepository.setActiveCommandWindowSeconds(seconds) }
     }
@@ -185,11 +188,9 @@ class VozAgentViewModel(
             true
         }
 
-        val overlay = Settings.canDrawOverlays(appContext)
         return SystemReadiness(
             hasMicrophonePermission = mic,
-            hasNotificationPermission = notif,
-            hasOverlayPermission = overlay
+            hasNotificationPermission = notif
         )
     }
 

@@ -6,32 +6,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.zip.ZipInputStream
 
 sealed interface ModelStatus {
     data object NotInstalled : ModelStatus
-    data class Downloading(val progressPercent: Int, val stage: String) : ModelStatus
+    data class Preparing(val progressPercent: Int, val stage: String) : ModelStatus
     data class Installed(val modelDir: File, val sizeMb: Long) : ModelStatus
     data class Error(val message: String) : ModelStatus
 }
 
 /**
- * Manages the offline Spanish Vosk acoustic/language model in app-private storage.
+ * 100% air-gapped offline model manager (zero network code / zero INTERNET permission).
  * Supports:
- * 1. Direct download of the official open-source `vosk-model-small-es-0.42` (~39 MB).
- * 2. 100% offline local ZIP import via Android Storage Access Framework (SAF).
- * 3. Bundled asset extraction if a model folder is packaged under `assets/models/`.
+ * 1. Automatic one-time extraction of the Spanish Vosk model bundled in APK `assets/models/`.
+ * 2. Offline local `.zip` import via Android Storage Access Framework (SAF) with Zip-Slip protection.
  */
 class VoskModelManager(
     private val context: Context
 ) {
+    private val mutex = Mutex()
+
     private val modelsRootDir: File
         get() = File(context.filesDir, "vosk_models").apply { mkdirs() }
 
@@ -53,97 +54,104 @@ class VoskModelManager(
         return next
     }
 
+    fun hasBundledSpanishModel(): Boolean = runCatching {
+        val entries = context.assets.list("$ASSETS_MODELS_ROOT/$SPANISH_MODEL_NAME")
+        entries != null && entries.contains("am") && entries.contains("conf")
+    }.getOrDefault(false)
+
     fun findInstalledModelDir(): File? {
         val root = modelsRootDir
         if (!root.exists()) return null
 
-        // Check direct children or nested extracted folder for standard Vosk markers (am/ + conf/)
         return root.walkTopDown()
             .maxDepth(3)
             .firstOrNull { dir -> dir.isDirectory && isValidVoskModelDir(dir) }
     }
 
     /**
-     * Downloads and extracts the official open-source Spanish Vosk small model (~39 MB).
+     * Extracts the bundled Spanish Vosk model from APK assets into private storage on first run.
+     * Completely offline — no Internet permission or downloads required.
      */
-    suspend fun downloadDefaultSpanishModel(): Result<File> = withContext(Dispatchers.IO) {
-        val tempZip = File(context.cacheDir, "vosk_es_model.zip")
-        runCatching {
-            _status.value = ModelStatus.Downloading(0, "Conectando con servidor de modelos...")
-            val connection = (URL(SPANISH_SMALL_MODEL_URL).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
+    suspend fun ensureBundledModelInstalled(): Result<File> = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            findInstalledModelDir()?.let { existing ->
+                _status.value = ModelStatus.Installed(existing, directorySizeMb(existing))
+                return@withContext Result.success(existing)
             }
 
-            try {
-                val code = connection.responseCode
-                require(code in 200..299) { "Error HTTP $code al descargar el modelo." }
-
-                val totalBytes = connection.contentLengthLong
-                connection.inputStream.use { input ->
-                    FileOutputStream(tempZip).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        var read: Int
-                        while (input.read(buffer).also { read = it } != -1) {
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0) {
-                                val pct = ((downloaded * 80) / totalBytes).toInt().coerceIn(1, 80)
-                                _status.value = ModelStatus.Downloading(
-                                    pct,
-                                    "Descargando modelo español (${downloaded / (1024 * 1024)} MB)..."
-                                )
-                            }
-                        }
-                    }
-                }
-            } finally {
-                connection.disconnect()
+            if (!hasBundledSpanishModel()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Este build no incluye modelo embebido. Importa un ZIP de Vosk en Ajustes.")
+                )
             }
 
-            _status.value = ModelStatus.Downloading(85, "Extrayendo modelo local...")
-            tempZip.inputStream().use { extractZipSafely(it) }
+            runCatching {
+                _status.value = ModelStatus.Preparing(10, "Preparando modelo español offline integrado...")
+                val targetDir = File(modelsRootDir, SPANISH_MODEL_NAME)
+                targetDir.deleteRecursively()
+                targetDir.mkdirs()
 
-            val installed = findInstalledModelDir()
-                ?: throw IllegalStateException("El archivo descargado no contiene un modelo Vosk válido.")
+                copyAssetFolder("$ASSETS_MODELS_ROOT/$SPANISH_MODEL_NAME", targetDir)
 
-            _status.value = ModelStatus.Installed(installed, directorySizeMb(installed))
-            installed
-        }.onFailure { err ->
-            _status.value = ModelStatus.Error(err.message ?: "Error al descargar el modelo Vosk")
-        }.also {
-            runCatching { tempZip.delete() }
+                val installed = findInstalledModelDir()
+                    ?: throw IllegalStateException("Error al verificar el modelo integrado.")
+
+                _status.value = ModelStatus.Installed(installed, directorySizeMb(installed))
+                installed
+            }.onFailure { err ->
+                _status.value = ModelStatus.Error(err.message ?: "Error al extraer el modelo integrado")
+            }
         }
     }
 
     /**
-     * Imports a Vosk Spanish model ZIP from local device storage (100% offline, no Internet needed).
+     * Imports a custom Vosk model ZIP from local device storage (100% offline via SAF).
      */
-    suspend fun importModelFromZipUri(uri: Uri): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            _status.value = ModelStatus.Downloading(30, "Importando archivo ZIP local...")
-            val stream = context.contentResolver.openInputStream(uri)
-                ?: throw IllegalArgumentException("No se pudo abrir el archivo seleccionado.")
-            stream.use { extractZipSafely(it) }
+    suspend fun importModelFromZipUri(uri: Uri): Result<File> = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                _status.value = ModelStatus.Preparing(30, "Importando archivo ZIP local...")
+                val stream = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalArgumentException("No se pudo abrir el archivo seleccionado.")
+                stream.use { extractZipSafely(it) }
 
-            val installed = findInstalledModelDir()
-                ?: throw IllegalStateException(
-                    "El ZIP no contiene un modelo Vosk válido (se esperan carpetas 'am' y 'conf')."
-                )
-            _status.value = ModelStatus.Installed(installed, directorySizeMb(installed))
-            installed
-        }.onFailure { err ->
-            _status.value = ModelStatus.Error(err.message ?: "Error al importar ZIP del modelo")
+                val installed = findInstalledModelDir()
+                    ?: throw IllegalStateException(
+                        "El ZIP no contiene un modelo Vosk válido (se esperan carpetas 'am' y 'conf')."
+                    )
+                _status.value = ModelStatus.Installed(installed, directorySizeMb(installed))
+                installed
+            }.onFailure { err ->
+                _status.value = ModelStatus.Error(err.message ?: "Error al importar ZIP del modelo")
+            }
         }
     }
 
-    suspend fun deleteInstalledModel(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            modelsRootDir.deleteRecursively()
-            modelsRootDir.mkdirs()
-            _status.value = ModelStatus.NotInstalled
+    suspend fun deleteInstalledModel(): Result<Unit> = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                modelsRootDir.deleteRecursively()
+                modelsRootDir.mkdirs()
+                _status.value = ModelStatus.NotInstalled
+            }
+        }
+    }
+
+    private fun copyAssetFolder(assetPath: String, destDir: File) {
+        val assetManager = context.assets
+        val children = assetManager.list(assetPath) ?: return
+        if (children.isEmpty()) {
+            destDir.parentFile?.mkdirs()
+            assetManager.open(assetPath).use { input ->
+                FileOutputStream(destDir).use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                }
+            }
+        } else {
+            destDir.mkdirs()
+            for (child in children) {
+                copyAssetFolder("$assetPath/$child", File(destDir, child))
+            }
         }
     }
 
@@ -157,7 +165,6 @@ class VoskModelManager(
             var entry = zis.nextEntry
             while (entry != null) {
                 val outFile = File(canonicalRoot, entry.name).canonicalFile
-                // Prevent Zip-Slip path traversal
                 if (!outFile.path.startsWith(canonicalRoot.path + File.separator)) {
                     throw SecurityException("Entrada ZIP inválida fuera del directorio destino: ${entry.name}")
                 }
@@ -191,8 +198,7 @@ class VoskModelManager(
     }
 
     companion object {
+        const val ASSETS_MODELS_ROOT = "models"
         const val SPANISH_MODEL_NAME = "vosk-model-small-es-0.42"
-        const val SPANISH_SMALL_MODEL_URL =
-            "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip"
     }
 }

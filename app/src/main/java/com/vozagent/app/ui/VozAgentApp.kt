@@ -38,7 +38,6 @@ fun VozAgentApp(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenOverlaySettings: () -> Unit,
     onPickModelZip: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -78,7 +77,6 @@ fun VozAgentApp(
                 onRequestMicPermission = onRequestMicPermission,
                 onRequestNotificationPermission = onRequestNotificationPermission,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                onOpenOverlaySettings = onOpenOverlaySettings,
                 onOpenModelSetup = { selectedTabIndex = VozTab.SETTINGS.ordinal },
                 modifier = Modifier.padding(innerPadding)
             )
@@ -92,17 +90,15 @@ fun VozAgentApp(
 
             VozTab.SETTINGS -> SettingsScreen(
                 uiState = uiState,
-                onDownloadSpanishModel = viewModel::downloadDefaultSpanishModel,
+                onPrepareBundledModel = viewModel::prepareBundledSpanishModel,
                 onPickLocalModelZip = onPickModelZip,
                 onDeleteModel = viewModel::deleteInstalledModel,
                 onUpdateWakeWord = viewModel::updateWakeWord,
                 onToggleWakeWord = viewModel::setWakeWordEnabled,
                 onToggleTts = viewModel::setTtsFeedbackEnabled,
                 onToggleLlmFallback = viewModel::setLocalLlmFallbackEnabled,
-                onToggleOverlay = viewModel::setFloatingOverlayEnabled,
                 onCommandWindowChanged = viewModel::setCommandWindowSeconds,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                onOpenOverlaySettings = onOpenOverlaySettings,
                 modifier = Modifier.padding(innerPadding)
             )
         }
