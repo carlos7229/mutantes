@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Security
@@ -34,6 +35,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vozagent.app.data.speech.ModelStatus
 import com.vozagent.app.data.speech.VoskModelManager
+import com.vozagent.app.domain.model.SpeechEngineMode
 import com.vozagent.app.ui.InstalledAppItem
 import com.vozagent.app.ui.VozAgentUiState
 import com.vozagent.app.ui.theme.EmeraldPulse
@@ -63,6 +66,8 @@ fun SettingsScreen(
     onDeleteModel: () -> Unit,
     onUpdateWakeWord: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
+    onToggleContinuousConversation: (Boolean) -> Unit,
+    onSelectSpeechEngineMode: (SpeechEngineMode) -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onToggleLlmFallback: (Boolean) -> Unit,
     onToggleFinancialShield: (Boolean) -> Unit,
@@ -90,7 +95,123 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineMedium
         )
 
-        // 1. Financial & Privacy Shield Card
+        // 1. Speech Recognition Engine Accuracy Selector
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Motor de Reconocimiento de Voz",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+
+                Text(
+                    text = if (uiState.runtime.onDeviceSttAvailable) {
+                        "Reconocimiento neuronal On-Device de Android detectado en este teléfono (alta precisión en español)."
+                    } else {
+                        "Usando Vosk Offline integrado con N-best y corrección fonética."
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (uiState.runtime.onDeviceSttAvailable) EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                EngineOptionRow(
+                    title = "Híbrido (Recomendado)",
+                    subtitle = "Vosk escucha \"${settings.wakeWord}\" 24/7 sin pitidos; al activarse usa Android On-Device para dictado y comandos largos con alta precisión.",
+                    selected = settings.speechEngineMode == SpeechEngineMode.HYBRID_ON_DEVICE,
+                    onSelect = { onSelectSpeechEngineMode(SpeechEngineMode.HYBRID_ON_DEVICE) }
+                )
+
+                EngineOptionRow(
+                    title = "Solo Android On-Device / Offline",
+                    subtitle = "Máxima precisión en español de Colombia/LATAM para dictado y flujos encadenados.",
+                    selected = settings.speechEngineMode == SpeechEngineMode.SYSTEM_OFFLINE_ONLY,
+                    onSelect = { onSelectSpeechEngineMode(SpeechEngineMode.SYSTEM_OFFLINE_ONLY) }
+                )
+
+                EngineOptionRow(
+                    title = "Solo Vosk Offline (N-best)",
+                    subtitle = "100% independiente de servicios del sistema (incluye 3 hipótesis + corrector fonético).",
+                    selected = settings.speechEngineMode == SpeechEngineMode.VOSK_ONLY,
+                    onSelect = { onSelectSpeechEngineMode(SpeechEngineMode.VOSK_ONLY) }
+                )
+            }
+        }
+
+        // 2. Wake Word & Continuous Chaining Session
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Activación y Encadenamiento",
+                    style = MaterialTheme.typography.titleMedium
+                )
+
+                SettingSwitchRow(
+                    title = "Conversación continua (encadenar pasos)",
+                    subtitle = "Tras activarlo, sigue escuchando el siguiente paso sin repetir la palabra clave hasta decir \"listo\" o tras la pausa",
+                    checked = settings.continuousConversationEnabled,
+                    onCheckedChange = onToggleContinuousConversation
+                )
+
+                SettingSwitchRow(
+                    title = "Requerir palabra clave",
+                    subtitle = "Evita activaciones accidentales en escucha continua",
+                    checked = settings.wakeWordEnabled,
+                    onCheckedChange = onToggleWakeWord
+                )
+
+                OutlinedTextField(
+                    value = wakeWordInput,
+                    onValueChange = { wakeWordInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Frase de activación en español") },
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                FilledTonalButton(
+                    onClick = { onUpdateWakeWord(wakeWordInput) },
+                    enabled = wakeWordInput.isNotBlank() && wakeWordInput.trim().lowercase() != settings.wakeWord
+                ) {
+                    Text("Guardar palabra clave")
+                }
+
+                Column {
+                    Text(
+                        text = "Ventana de sesión activa: ${settings.activeCommandWindowSeconds} s",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Slider(
+                        value = settings.activeCommandWindowSeconds.toFloat(),
+                        onValueChange = { onCommandWindowChanged(it.roundToInt()) },
+                        valueRange = 5f..25f,
+                        steps = 19
+                    )
+                }
+            }
+        }
+
+        // 3. Financial & Privacy Shield Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -165,7 +286,7 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Offline Vosk Spanish Model Card (100% air-gapped — NO INTERNET permission)
+        // 4. Offline Vosk Spanish Model Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -176,11 +297,11 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Modelo de voz offline (Vosk Español)",
+                    text = "Modelo Vosk Offline (Wake-Word y Respaldo)",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = "VozAgent no solicita permiso de Internet. Usa el modelo integrado (${VoskModelManager.SPANISH_MODEL_NAME}) o importa cualquier modelo Vosk en formato .zip desde tu dispositivo.",
+                    text = "Modelo integrado: ${VoskModelManager.SPANISH_MODEL_NAME}. También puedes importar un modelo Vosk más grande (.zip) desde el dispositivo.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -255,60 +376,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Wake Word & Listening Behavior
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "Activación por voz (Wake Word)",
-                    style = MaterialTheme.typography.titleMedium
-                )
-
-                SettingSwitchRow(
-                    title = "Requerir palabra clave",
-                    subtitle = "Evita activaciones accidentales en escucha continua",
-                    checked = settings.wakeWordEnabled,
-                    onCheckedChange = onToggleWakeWord
-                )
-
-                OutlinedTextField(
-                    value = wakeWordInput,
-                    onValueChange = { wakeWordInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Frase de activación en español") },
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                FilledTonalButton(
-                    onClick = { onUpdateWakeWord(wakeWordInput) },
-                    enabled = wakeWordInput.isNotBlank() && wakeWordInput.trim().lowercase() != settings.wakeWord
-                ) {
-                    Text("Guardar palabra clave")
-                }
-
-                Column {
-                    Text(
-                        text = "Ventana de escucha tras activación: ${settings.activeCommandWindowSeconds} s",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Slider(
-                        value = settings.activeCommandWindowSeconds.toFloat(),
-                        onValueChange = { onCommandWindowChanged(it.roundToInt()) },
-                        valueRange = 4f..20f,
-                        steps = 15
-                    )
-                }
-            }
-        }
-
-        // 4. Feedback & Hybrid LLM Settings
+        // 5. Feedback & Hybrid LLM Settings
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -380,6 +448,37 @@ fun SettingsScreen(
             },
             onDismiss = { showAppGuardDialog = false }
         )
+    }
+}
+
+@Composable
+private fun EngineOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onSelect: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        RadioButton(selected = selected, onClick = onSelect)
+        Spacer(Modifier.width(6.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 

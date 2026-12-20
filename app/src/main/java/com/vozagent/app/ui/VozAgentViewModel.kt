@@ -112,7 +112,8 @@ class VozAgentViewModel(
             transientMessageFlow.value = "Concede el permiso de micrófono para iniciar la escucha local."
             return
         }
-        if (container.modelManager.findInstalledModelDir() == null && !hasBundled) {
+        val canUseSystem = container.speechEngine.isOnDeviceSystemAvailable
+        if (container.modelManager.findInstalledModelDir() == null && !hasBundled && !canUseSystem) {
             transientMessageFlow.value = "Importa un archivo ZIP de modelo español Vosk en Ajustes."
             return
         }
@@ -176,6 +177,24 @@ class VozAgentViewModel(
 
     fun setWakeWordEnabled(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.setWakeWordEnabled(enabled) }
+    }
+
+    fun setContinuousConversationEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setContinuousConversationEnabled(enabled) }
+    }
+
+    fun setSpeechEngineMode(mode: com.vozagent.app.domain.model.SpeechEngineMode) {
+        viewModelScope.launch {
+            container.settingsRepository.setSpeechEngineMode(mode)
+            transientMessageFlow.value = when (mode) {
+                com.vozagent.app.domain.model.SpeechEngineMode.HYBRID_ON_DEVICE ->
+                    "Motor Híbrido activado (Vosk wake-word + Android On-Device para comandos)."
+                com.vozagent.app.domain.model.SpeechEngineMode.SYSTEM_OFFLINE_ONLY ->
+                    "Motor Android On-Device / Offline activado."
+                com.vozagent.app.domain.model.SpeechEngineMode.VOSK_ONLY ->
+                    "Motor Solo Vosk Offline (N-best) activado."
+            }
+        }
     }
 
     fun setTtsFeedbackEnabled(enabled: Boolean) {

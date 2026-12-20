@@ -45,12 +45,20 @@ private data class CommandCategory(
 
 private val defaultCommandCatalog = listOf(
     CommandCategory(
+        title = "Flujos encadenados (multipaso)",
+        examples = listOf(
+            "abre WhatsApp, después busca el chat amor, dicta hola cómo estás y dale enviar",
+            "abre ajustes y baja",
+            "sube el volumen y enciende la linterna"
+        )
+    ),
+    CommandCategory(
         title = "Navegación global (sin root)",
         examples = listOf("atrás", "inicio", "recientes", "notificaciones", "ajustes rápidos", "captura de pantalla")
     ),
     CommandCategory(
         title = "Control de pantalla (Accesibilidad)",
-        examples = listOf("lee la pantalla", "baja", "sube", "toca enviar", "escribe hola mundo")
+        examples = listOf("busca el chat amor", "lee la pantalla", "baja", "sube", "toca enviar", "escribe hola mundo", "dale enviar")
     ),
     CommandCategory(
         title = "Apps y sistema",
@@ -58,7 +66,7 @@ private val defaultCommandCatalog = listOf(
     ),
     CommandCategory(
         title = "Control del agente",
-        examples = listOf("ayuda", "repite", "pausa", "detente")
+        examples = listOf("listo", "ayuda", "repite", "pausa", "detente")
     )
 )
 

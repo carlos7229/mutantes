@@ -1,5 +1,6 @@
 package com.vozagent.app.domain.orchestrator
 
+import com.vozagent.app.domain.engine.ListeningProfile
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
 import com.vozagent.app.domain.executor.AccessibilityGateway
 import com.vozagent.app.domain.executor.DeviceActionExecutor
@@ -30,11 +31,13 @@ import java.io.File
 class AgentOrchestratorTest {
 
     private class FakeSpeechEngine : SpeechRecognitionEngine {
-        override val engineName = "FakeVosk"
+        override val engineName = "FakeHybridSTT"
         override val isModelLoaded = MutableStateFlow(false)
         override val isListening = MutableStateFlow(false)
         private val _events = MutableSharedFlow<SpeechEvent>(extraBufferCapacity = 16)
         override val events: Flow<SpeechEvent> = _events
+
+        val profileHistory = mutableListOf<ListeningProfile>()
 
         override suspend fun loadModel(modelDirectory: File): Result<Unit> {
             isModelLoaded.value = true
@@ -44,6 +47,10 @@ class AgentOrchestratorTest {
         override suspend fun startListening(): Result<Unit> {
             isListening.value = true
             return Result.success(Unit)
+        }
+
+        override suspend fun setListeningProfile(profile: ListeningProfile) {
+            profileHistory.add(profile)
         }
 
         override suspend fun stopListening() {
@@ -63,6 +70,7 @@ class AgentOrchestratorTest {
         override fun performGlobalNavigation(action: GlobalNavAction) = ActionExecutionResult(true, "OK")
         override fun clickElementByQuery(query: String, longClick: Boolean) = ActionExecutionResult(true, "OK")
         override fun typeTextInFocusedField(text: String, submit: Boolean) = ActionExecutionResult(true, "OK")
+        override suspend fun searchInCurrentApp(query: String, openMatch: Boolean) = ActionExecutionResult(true, "OK")
         override fun performScroll(direction: ScrollDirection) = ActionExecutionResult(true, "OK")
         override fun readScreenSummary() = ActionExecutionResult(true, "Pantalla de prueba")
     }
@@ -85,12 +93,18 @@ class AgentOrchestratorTest {
     }
 
     @Test
-    fun `processes wake word with inline command, executes action, speaks feedback, and records history`() =
+    fun `processes wake word with inline command and returns to wake word when continuous mode is off`() =
         runTest(UnconfinedTestDispatcher()) {
             val engine = FakeSpeechEngine()
             val executor = RecordingExecutor()
             val tts = RecordingTts()
-            val settings = MutableStateFlow(AgentSettings(wakeWord = "oye agente", wakeWordEnabled = true))
+            val settings = MutableStateFlow(
+                AgentSettings(
+                    wakeWord = "oye agente",
+                    wakeWordEnabled = true,
+                    continuousConversationEnabled = false
+                )
+            )
 
             val orchestrator = AgentOrchestrator(
                 scope = backgroundScope,
@@ -120,6 +134,99 @@ class AgentOrchestratorTest {
             assertTrue(orchestrator.runtime.value.history.first().success)
             assertTrue(tts.spoken.isNotEmpty())
             assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+        }
+
+    @Test
+    fun `continuous conversation chains follow-up commands without repeating wake word until listo`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val engine = FakeSpeechEngine()
+            val executor = RecordingExecutor()
+            val settings = MutableStateFlow(
+                AgentSettings(
+                    wakeWord = "oye agente",
+                    wakeWordEnabled = true,
+                    continuousConversationEnabled = true,
+                    ttsFeedbackEnabled = false
+                )
+            )
+
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = engine,
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = executor,
+                accessibilityGateway = FakeAccessibilityGateway(),
+                ttsGateway = RecordingTts(),
+                settingsFlow = settings
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+
+            // Step 1: Activate + open WhatsApp
+            engine.emit(SpeechEvent.FinalResult("oye agente abre whatsapp"))
+            assertEquals(
+                AgentState.ListeningCommand("", isFollowUpSession = true),
+                orchestrator.runtime.value.state
+            )
+            assertEquals(ListeningProfile.ACTIVE_COMMAND, engine.profileHistory.last())
+
+            // Step 2: Follow-up WITHOUT wake word
+            engine.emit(SpeechEvent.FinalResult("busca el chat amor"))
+            // Step 3: Follow-up dictation WITHOUT wake word
+            engine.emit(SpeechEvent.FinalResult("dicta ya voy llegando"))
+            // Step 4: Follow-up send WITHOUT wake word
+            engine.emit(SpeechEvent.FinalResult("dale enviar"))
+
+            assertEquals(
+                listOf(
+                    AgentAction.OpenApp("whatsapp"),
+                    AgentAction.SearchInApp("amor", openMatch = true),
+                    AgentAction.TypeText("ya voy llegando", submit = false),
+                    AgentAction.ClickElement("enviar", longClick = false)
+                ),
+                executor.executed
+            )
+
+            // Step 5: End session cleanly
+            engine.emit(SpeechEvent.FinalResult("listo"))
+            assertEquals(AgentState.WaitingForWakeWord("oye agente"), orchestrator.runtime.value.state)
+            assertEquals(ListeningProfile.PASSIVE_WAKE_WORD, engine.profileHistory.last())
+        }
+
+    @Test
+    fun `uses N-best alternative when primary ASR hypothesis is garbled`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val engine = FakeSpeechEngine()
+            val executor = RecordingExecutor()
+            val settings = MutableStateFlow(
+                AgentSettings(
+                    wakeWord = "oye agente",
+                    wakeWordEnabled = false,
+                    continuousConversationEnabled = false,
+                    ttsFeedbackEnabled = false
+                )
+            )
+
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = engine,
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = executor,
+                accessibilityGateway = FakeAccessibilityGateway(),
+                ttsGateway = RecordingTts(),
+                settingsFlow = settings
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            engine.emit(
+                SpeechEvent.FinalResult(
+                    text = "a ver agua sap",
+                    alternatives = listOf("abre whatsapp")
+                )
+            )
+
+            assertEquals(listOf(AgentAction.OpenApp("whatsapp")), executor.executed)
         }
 
     @Test

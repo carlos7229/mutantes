@@ -13,10 +13,12 @@ import kotlinx.coroutines.flow.StateFlow
 interface AccessibilityGateway {
     val isConnected: StateFlow<Boolean>
 
+    fun currentPackageName(): String? = null
     fun captureScreenSnapshot(): UiScreenSnapshot?
     fun performGlobalNavigation(action: GlobalNavAction): ActionExecutionResult
     fun clickElementByQuery(query: String, longClick: Boolean = false): ActionExecutionResult
     fun typeTextInFocusedField(text: String, submit: Boolean = false): ActionExecutionResult
+    suspend fun searchInCurrentApp(query: String, openMatch: Boolean = true): ActionExecutionResult
     fun performScroll(direction: ScrollDirection): ActionExecutionResult
     fun readScreenSummary(): ActionExecutionResult
 }

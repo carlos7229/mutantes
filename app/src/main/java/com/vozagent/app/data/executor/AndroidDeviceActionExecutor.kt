@@ -41,6 +41,11 @@ class AndroidDeviceActionExecutor(
         is AgentAction.TypeText ->
             accessibilityGateway.typeTextInFocusedField(action.text, action.submit)
 
+        is AgentAction.SearchInApp ->
+            accessibilityGateway.searchInCurrentApp(action.query, action.openMatch)
+
+        is AgentAction.WaitForUi -> waitForUiTransition(action.durationMs)
+
         is AgentAction.Scroll ->
             accessibilityGateway.performScroll(action.direction)
 
@@ -55,11 +60,27 @@ class AndroidDeviceActionExecutor(
         is AgentAction.WebSearch -> performWebSearch(action.query)
         is AgentAction.DialNumber -> openDialer(action.query)
 
+        AgentAction.EndConversationSession,
         AgentAction.PauseListening,
         AgentAction.StopAgent,
         AgentAction.RepeatLast,
         AgentAction.ShowHelp,
         is AgentAction.SpeakResponse -> ActionExecutionResult(true, "Listo.")
+    }
+
+    private suspend fun waitForUiTransition(maxDurationMs: Long): ActionExecutionResult {
+        val initialPkg = accessibilityGateway.currentPackageName()
+        val deadline = System.currentTimeMillis() + maxDurationMs.coerceIn(300L, 5000L)
+        while (System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(200L)
+            val currentPkg = accessibilityGateway.currentPackageName()
+            if (initialPkg != null && currentPkg != null && currentPkg != initialPkg) {
+                // Window switched to the new app — allow brief UI settle
+                kotlinx.coroutines.delay(550L)
+                break
+            }
+        }
+        return ActionExecutionResult(true, "")
     }
 
     private suspend fun openInstalledApp(rawQuery: String): ActionExecutionResult =

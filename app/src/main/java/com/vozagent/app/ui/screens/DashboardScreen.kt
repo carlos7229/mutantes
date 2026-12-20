@@ -90,8 +90,8 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "100% offline · Sin Internet · Sin root",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = runtime.activeSpeechEngineLabel,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -99,10 +99,13 @@ fun DashboardScreen(
                 onClick = onOpenModelSetup,
                 label = {
                     Text(
-                        when (uiState.modelStatus) {
-                            is ModelStatus.Installed -> "Vosk ES Listo"
-                            is ModelStatus.Preparing -> "Preparando..."
-                            else -> "Sin Modelo"
+                        when {
+                            uiState.runtime.onDeviceSttAvailable &&
+                                uiState.settings.speechEngineMode != com.vozagent.app.domain.model.SpeechEngineMode.VOSK_ONLY ->
+                                "On-Device ES"
+                            uiState.modelStatus is ModelStatus.Installed -> "Vosk ES Listo"
+                            uiState.modelStatus is ModelStatus.Preparing -> "Preparando..."
+                            else -> "Configurar"
                         }
                     )
                 },
@@ -216,7 +219,7 @@ fun DashboardScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Ejecuta cualquier orden en español por el mismo motor híbrido que usa tu voz.",
+                    text = "Prueba órdenes simples o encadenadas con \"después\", \"luego\" o \"cuando esto pase\".",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -227,7 +230,7 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
-                    placeholder = { Text("Ej: sube el volumen, abre ajustes, lee la pantalla") },
+                    placeholder = { Text("Ej: abre WhatsApp, después busca el chat amor") },
                     trailingIcon = {
                         IconButton(
                             onClick = {
@@ -367,7 +370,9 @@ private fun statusHeadline(state: AgentState): String = when (state) {
     AgentState.Idle -> "Agente en reposo"
     is AgentState.LoadingModel -> state.message
     is AgentState.WaitingForWakeWord -> "Di \"${state.wakeWord}\" para activar"
-    is AgentState.ListeningCommand -> "Escuchando tu comando..."
+    is AgentState.ListeningCommand ->
+        if (state.isFollowUpSession) "Sesión activa · Di el siguiente paso o \"listo\""
+        else "Escuchando tu comando..."
     is AgentState.Processing -> "Interpretando localmente..."
     is AgentState.Executing -> state.actionSummary
     is AgentState.Error -> state.message

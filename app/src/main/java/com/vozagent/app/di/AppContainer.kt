@@ -4,6 +4,8 @@ import android.content.Context
 import com.vozagent.app.data.executor.AndroidDeviceActionExecutor
 import com.vozagent.app.data.executor.AndroidTtsGateway
 import com.vozagent.app.data.preferences.AgentSettingsRepository
+import com.vozagent.app.data.speech.AndroidOnDeviceSpeechEngine
+import com.vozagent.app.data.speech.HybridSpeechEngine
 import com.vozagent.app.data.speech.VoskModelManager
 import com.vozagent.app.data.speech.VoskSpeechEngine
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
@@ -16,6 +18,7 @@ import com.vozagent.app.domain.nlu.LocalLlmInterpreter
 import com.vozagent.app.domain.nlu.RuleBasedSpanishInterpreter
 import com.vozagent.app.domain.nlu.StubLocalLlmProvider
 import com.vozagent.app.domain.orchestrator.AgentOrchestrator
+import com.vozagent.app.domain.security.SensitiveAppGuard
 import com.vozagent.app.service.AccessibilityBridge
 import com.vozagent.app.service.VozListeningService
 import kotlinx.coroutines.CoroutineScope
@@ -24,8 +27,6 @@ import kotlinx.coroutines.SupervisorJob
 
 /**
  * Explicit, zero-reflection Dependency Injection container for VozAgent.
- * Swapping Vosk for Sherpa-ONNX or plugging in a MediaPipe/llama.cpp [LlmInferenceProvider]
- * is a single-line change here.
  */
 class AppContainer(private val appContext: Context) {
 
@@ -38,10 +39,18 @@ class AppContainer(private val appContext: Context) {
 
     val modelManager: VoskModelManager = VoskModelManager(appContext)
 
-    val speechEngine: SpeechRecognitionEngine = VoskSpeechEngine()
+    private val voskSpeechEngine: VoskSpeechEngine = VoskSpeechEngine()
+    private val androidOnDeviceSpeechEngine: AndroidOnDeviceSpeechEngine =
+        AndroidOnDeviceSpeechEngine(appContext)
 
-    val sensitiveAppGuard: com.vozagent.app.domain.security.SensitiveAppGuard =
-        com.vozagent.app.domain.security.SensitiveAppGuard()
+    val speechEngine: SpeechRecognitionEngine = HybridSpeechEngine(
+        scope = applicationScope,
+        voskEngine = voskSpeechEngine,
+        onDeviceEngine = androidOnDeviceSpeechEngine,
+        settingsFlow = settingsRepository.settings
+    )
+
+    val sensitiveAppGuard: SensitiveAppGuard = SensitiveAppGuard()
 
     val accessibilityGateway: AccessibilityGateway = AccessibilityBridge.apply {
         configureGuard(sensitiveAppGuard) { settingsRepository.settings.value }

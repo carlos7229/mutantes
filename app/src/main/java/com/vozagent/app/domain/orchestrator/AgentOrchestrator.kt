@@ -1,5 +1,6 @@
 package com.vozagent.app.domain.orchestrator
 
+import com.vozagent.app.domain.engine.ListeningProfile
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
 import com.vozagent.app.domain.executor.AccessibilityGateway
 import com.vozagent.app.domain.executor.DeviceActionExecutor
@@ -14,9 +15,11 @@ import com.vozagent.app.domain.model.CommandExecutionRecord
 import com.vozagent.app.domain.model.InterpretationSource
 import com.vozagent.app.domain.model.SpeechEvent
 import com.vozagent.app.domain.nlu.CommandInterpreter
+import com.vozagent.app.domain.nlu.SpanishPhoneticCorrector
 import com.vozagent.app.domain.nlu.WakeWordDetector
 import com.vozagent.app.domain.nlu.WakeWordMatch
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,8 +31,9 @@ import java.io.File
 import java.util.UUID
 
 /**
- * Central state machine coordinating local Vosk speech events, wake-word activation,
- * hybrid NLU interpretation, non-root execution, TTS feedback, and command history.
+ * Central state machine coordinating local speech recognition (Vosk / Android On-Device Hybrid),
+ * wake-word activation, N-best hypothesis selection, multi-step chained workflows,
+ * continuous follow-up conversation sessions, non-root execution, and TTS feedback.
  */
 class AgentOrchestrator(
     private val scope: CoroutineScope,
@@ -48,6 +52,8 @@ class AgentOrchestrator(
     private val _runtime = MutableStateFlow(
         AgentRuntimeSnapshot(
             isAccessibilityConnected = accessibilityGateway.isConnected.value,
+            activeSpeechEngineLabel = speechEngine.engineName,
+            onDeviceSttAvailable = speechEngine.isOnDeviceSystemAvailable,
             localLlmAvailable = localLlmAvailableProvider(),
             localLlmProviderName = localLlmNameProvider()
         )
@@ -58,6 +64,7 @@ class AgentOrchestrator(
     private var commandWindowTimeoutJob: Job? = null
     private var lastExecutedPlan: AgentActionPlan? = null
     private var isAwakeForCommand: Boolean = false
+    private var isFollowUpSession: Boolean = false
 
     init {
         scope.launch {
@@ -67,13 +74,23 @@ class AgentOrchestrator(
         }
         scope.launch {
             settingsFlow.collect { settings ->
+                _runtime.update {
+                    it.copy(
+                        activeSpeechEngineLabel = speechEngine.engineName,
+                        onDeviceSttAvailable = speechEngine.isOnDeviceSystemAvailable
+                    )
+                }
                 if (_runtime.value.isServiceRunning) {
                     val currentState = _runtime.value.state
                     if (currentState is AgentState.WaitingForWakeWord || currentState is AgentState.ListeningCommand) {
                         if (!settings.wakeWordEnabled) {
                             isAwakeForCommand = true
-                            _runtime.update { it.copy(state = AgentState.ListeningCommand(it.partialTranscript)) }
+                            speechEngine.setListeningProfile(ListeningProfile.ACTIVE_COMMAND)
+                            _runtime.update {
+                                it.copy(state = AgentState.ListeningCommand(it.partialTranscript, isFollowUpSession))
+                            }
                         } else if (!isAwakeForCommand) {
+                            speechEngine.setListeningProfile(ListeningProfile.PASSIVE_WAKE_WORD)
                             _runtime.update { it.copy(state = AgentState.WaitingForWakeWord(settings.wakeWord)) }
                         }
                     }
@@ -83,26 +100,36 @@ class AgentOrchestrator(
     }
 
     /**
-     * Loads the offline Vosk model from disk (if not already loaded) and starts continuous microphone capture.
+     * Loads the offline speech model (if not already loaded) and starts continuous microphone capture.
      */
     suspend fun startVoiceSession(modelDir: File): Result<Unit> {
         val settings = settingsFlow.value
         if (!speechEngine.isModelLoaded.value) {
             _runtime.update {
                 it.copy(
-                    state = AgentState.LoadingModel("Cargando modelo local Vosk..."),
+                    state = AgentState.LoadingModel("Cargando motor de voz local..."),
                     isServiceRunning = true
                 )
             }
             val loadResult = speechEngine.loadModel(modelDir)
             if (loadResult.isFailure) {
-                val msg = loadResult.exceptionOrNull()?.message ?: "No se pudo cargar el modelo Vosk"
+                val msg = loadResult.exceptionOrNull()?.message ?: "No se pudo iniciar el motor de voz"
                 _runtime.update { it.copy(state = AgentState.Error(msg), isServiceRunning = false) }
                 return Result.failure(loadResult.exceptionOrNull() ?: IllegalStateException(msg))
             }
         }
 
         ensureSpeechCollector()
+        isAwakeForCommand = !settings.wakeWordEnabled
+        isFollowUpSession = false
+
+        val initialProfile = if (isAwakeForCommand) {
+            ListeningProfile.ACTIVE_COMMAND
+        } else {
+            ListeningProfile.PASSIVE_WAKE_WORD
+        }
+        speechEngine.setListeningProfile(initialProfile)
+
         val startResult = speechEngine.startListening()
         if (startResult.isFailure) {
             val msg = startResult.exceptionOrNull()?.message ?: "Error al iniciar micrófono"
@@ -110,14 +137,15 @@ class AgentOrchestrator(
             return startResult
         }
 
-        isAwakeForCommand = !settings.wakeWordEnabled
         _runtime.update {
             it.copy(
                 isServiceRunning = true,
+                activeSpeechEngineLabel = speechEngine.engineName,
+                onDeviceSttAvailable = speechEngine.isOnDeviceSystemAvailable,
                 state = if (settings.wakeWordEnabled) {
                     AgentState.WaitingForWakeWord(settings.wakeWord)
                 } else {
-                    AgentState.ListeningCommand("")
+                    AgentState.ListeningCommand("", isFollowUpSession = false)
                 }
             )
         }
@@ -125,19 +153,20 @@ class AgentOrchestrator(
     }
 
     /**
-     * Manually activates the active command window (Push-to-Talk or Floating Orb tap)
+     * Manually activates the high-accuracy command window (Push-to-Talk or Notification action)
      * without waiting for the wake word.
      */
     fun triggerManualCommandWindow() {
         if (!_runtime.value.isServiceRunning) return
-        isAwakeForCommand = true
-        _runtime.update { it.copy(state = AgentState.ListeningCommand(""), partialTranscript = "") }
-        scheduleCommandWindowTimeout()
+        scope.launch {
+            enterActiveCommandMode(followUp = false)
+        }
     }
 
     suspend fun stopVoiceSession() {
         commandWindowTimeoutJob?.cancel()
         isAwakeForCommand = false
+        isFollowUpSession = false
         speechEngine.stopListening()
         _runtime.update {
             it.copy(
@@ -149,15 +178,15 @@ class AgentOrchestrator(
     }
 
     /**
-     * Directly processes a typed or quick-test Spanish command through the exact same
-     * hybrid NLU + non-root executor pipeline used by voice input.
+     * Directly processes a typed or quick-test Spanish command (including chained workflows)
+     * through the exact same hybrid NLU + non-root executor pipeline used by voice input.
      */
     suspend fun submitTextCommand(rawCommand: String): ActionExecutionResult {
         val cleaned = rawCommand.trim()
         if (cleaned.isBlank()) {
             return ActionExecutionResult(false, "Escribe o dicta un comando.")
         }
-        return processCommandUtterance(cleaned)
+        return processCommandCandidates(listOf(cleaned), triggeredByVoice = false)
     }
 
     fun clearHistory() {
@@ -166,7 +195,7 @@ class AgentOrchestrator(
 
     private fun ensureSpeechCollector() {
         if (speechCollectorJob?.isActive == true) return
-        speechCollectorJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        speechCollectorJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             speechEngine.events.collect { event ->
                 handleSpeechEvent(event)
             }
@@ -185,20 +214,18 @@ class AgentOrchestrator(
                 if (!isAwakeForCommand && settings.wakeWordEnabled) {
                     val wakeMatch = wakeWordDetector.detect(text, settings.wakeWord)
                     if (wakeMatch !is WakeWordMatch.NotMatched) {
-                        isAwakeForCommand = true
                         val inlineText = (wakeMatch as? WakeWordMatch.TriggeredWithCommand)?.commandText.orEmpty()
                         _runtime.update {
                             it.copy(
-                                state = AgentState.ListeningCommand(inlineText),
+                                state = AgentState.ListeningCommand(inlineText, isFollowUpSession = false),
                                 partialTranscript = inlineText
                             )
                         }
-                        scheduleCommandWindowTimeout()
                     }
                 } else {
                     _runtime.update {
                         it.copy(
-                            state = AgentState.ListeningCommand(text),
+                            state = AgentState.ListeningCommand(text, isFollowUpSession = isFollowUpSession),
                             partialTranscript = text
                         )
                     }
@@ -206,46 +233,53 @@ class AgentOrchestrator(
             }
 
             is SpeechEvent.FinalResult -> {
-                val text = event.text.trim()
-                if (text.isBlank()) return
+                val allHypotheses = (listOf(event.text) + event.alternatives)
+                    .map { SpanishPhoneticCorrector.correct(it) }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                if (allHypotheses.isEmpty()) return
 
                 if (settings.wakeWordEnabled && !isAwakeForCommand) {
-                    when (val match = wakeWordDetector.detect(text, settings.wakeWord)) {
+                    val matchPair = allHypotheses.firstNotNullOfOrNull { hyp ->
+                        val match = wakeWordDetector.detect(hyp, settings.wakeWord)
+                        if (match !is WakeWordMatch.NotMatched) hyp to match else null
+                    } ?: return
+
+                    when (val match = matchPair.second) {
                         WakeWordMatch.NotMatched -> Unit
                         WakeWordMatch.TriggeredOnly -> {
-                            isAwakeForCommand = true
-                            _runtime.update {
-                                it.copy(
-                                    state = AgentState.ListeningCommand(""),
-                                    partialTranscript = ""
-                                )
-                            }
+                            enterActiveCommandMode(followUp = false)
                             if (settings.ttsFeedbackEnabled) {
                                 ttsGateway.speak("Te escucho")
                             }
-                            scheduleCommandWindowTimeout()
                         }
 
                         is WakeWordMatch.TriggeredWithCommand -> {
                             commandWindowTimeoutJob?.cancel()
-                            isAwakeForCommand = false
-                            processCommandUtterance(match.commandText)
+                            val commandCandidates = allHypotheses.mapNotNull { hyp ->
+                                (wakeWordDetector.detect(hyp, settings.wakeWord) as? WakeWordMatch.TriggeredWithCommand)?.commandText
+                            }.distinct()
+                            processCommandCandidates(
+                                candidates = commandCandidates.ifEmpty { listOf(match.commandText) },
+                                triggeredByVoice = true
+                            )
                         }
                     }
                 } else {
-                    // Strip wake word if the user repeated it while already awake
-                    val commandText = when (val match = wakeWordDetector.detect(text, settings.wakeWord)) {
-                        is WakeWordMatch.TriggeredWithCommand -> match.commandText
-                        WakeWordMatch.TriggeredOnly -> ""
-                        WakeWordMatch.NotMatched -> text
-                    }
+                    // Already awake (active command or follow-up chaining session)
+                    val commandCandidates = allHypotheses.mapNotNull { hyp ->
+                        when (val match = wakeWordDetector.detect(hyp, settings.wakeWord)) {
+                            is WakeWordMatch.TriggeredWithCommand -> match.commandText
+                            WakeWordMatch.TriggeredOnly -> null
+                            WakeWordMatch.NotMatched -> hyp
+                        }
+                    }.filter { it.isNotBlank() }.distinct()
+
                     commandWindowTimeoutJob?.cancel()
-                    if (commandText.isNotBlank()) {
-                        processCommandUtterance(commandText)
-                    }
-                    if (settings.wakeWordEnabled) {
-                        isAwakeForCommand = false
-                        restoreListeningState()
+                    if (commandCandidates.isNotEmpty()) {
+                        processCommandCandidates(commandCandidates, triggeredByVoice = true)
+                    } else {
+                        scheduleCommandWindowTimeout()
                     }
                 }
             }
@@ -262,6 +296,7 @@ class AgentOrchestrator(
             SpeechEvent.Stopped -> {
                 commandWindowTimeoutJob?.cancel()
                 isAwakeForCommand = false
+                isFollowUpSession = false
                 _runtime.update {
                     it.copy(
                         state = AgentState.Idle,
@@ -273,24 +308,39 @@ class AgentOrchestrator(
         }
     }
 
-    private suspend fun processCommandUtterance(utterance: String): ActionExecutionResult {
+    private suspend fun processCommandCandidates(
+        candidates: List<String>,
+        triggeredByVoice: Boolean
+    ): ActionExecutionResult {
+        val primaryUtterance = candidates.first()
         val startedAt = clockMillis()
         _runtime.update {
             it.copy(
-                state = AgentState.Processing(utterance),
-                lastUtterance = utterance,
+                state = AgentState.Processing(primaryUtterance),
+                lastUtterance = primaryUtterance,
                 partialTranscript = ""
             )
         }
 
         val snapshot = accessibilityGateway.captureScreenSnapshot()
-        val plan = interpreter.interpret(utterance, snapshot)
+
+        // Try primary transcript first, then N-best acoustic alternatives for much higher accuracy
+        var matchedUtterance = primaryUtterance
+        var plan: AgentActionPlan? = null
+        for (candidate in candidates) {
+            val interpreted = interpreter.interpret(candidate, snapshot)
+            if (interpreted != null) {
+                plan = interpreted
+                matchedUtterance = candidate
+                break
+            }
+        }
 
         if (plan == null) {
             val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
-            val feedback = "No entendí \"$utterance\". Di \"ayuda\" para ver comandos."
+            val feedback = "No entendí \"$primaryUtterance\". Intenta de nuevo o di \"listo\"."
             recordExecution(
-                utterance = utterance,
+                utterance = primaryUtterance,
                 summary = "Comando no reconocido",
                 source = InterpretationSource.RULE_ENGINE,
                 success = false,
@@ -298,20 +348,25 @@ class AgentOrchestrator(
                 latencyMs = latency
             )
             speakIfEnabled(feedback)
-            restoreListeningState()
+            finishCommandTurn(keepSessionAlive = triggeredByVoice && settingsFlow.value.continuousConversationEnabled)
             return ActionExecutionResult(false, feedback)
         }
 
         val result = executePlan(plan)
         val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
 
-        // Remember executable plans except RepeatLast itself
-        if (plan.actions.none { it is AgentAction.RepeatLast }) {
+        val endedSessionExplicitly = plan.actions.any {
+            it is AgentAction.EndConversationSession ||
+                it is AgentAction.PauseListening ||
+                it is AgentAction.StopAgent
+        }
+
+        if (plan.actions.none { it is AgentAction.RepeatLast || it is AgentAction.EndConversationSession }) {
             lastExecutedPlan = plan
         }
 
         recordExecution(
-            utterance = utterance,
+            utterance = matchedUtterance,
             summary = plan.summary,
             source = plan.source,
             success = result.success,
@@ -320,7 +375,13 @@ class AgentOrchestrator(
         )
 
         speakIfEnabled(result.spokenFeedback)
-        restoreListeningState()
+
+        val shouldKeepFollowUp = triggeredByVoice &&
+            !endedSessionExplicitly &&
+            settingsFlow.value.continuousConversationEnabled &&
+            _runtime.value.isServiceRunning
+
+        finishCommandTurn(keepSessionAlive = shouldKeepFollowUp)
         return result
     }
 
@@ -328,10 +389,19 @@ class AgentOrchestrator(
         _runtime.update { it.copy(state = AgentState.Executing(plan.summary)) }
 
         var lastResult = ActionExecutionResult(true, "Listo.")
+        val spokenSummaries = mutableListOf<String>()
+
         for (action in plan.actions) {
             lastResult = when (action) {
+                AgentAction.EndConversationSession -> {
+                    isAwakeForCommand = false
+                    isFollowUpSession = false
+                    ActionExecutionResult(true, "Listo, quedo atento a tu palabra clave.")
+                }
+
                 AgentAction.PauseListening -> {
                     isAwakeForCommand = false
+                    isFollowUpSession = false
                     ActionExecutionResult(true, "Escucha en pausa. Di tu palabra clave para volver.")
                 }
 
@@ -352,7 +422,7 @@ class AgentOrchestrator(
 
                 AgentAction.ShowHelp -> ActionExecutionResult(
                     success = true,
-                    spokenFeedback = "Puedes decir: abre WhatsApp, atrás, inicio, baja, toca enviar, escribe hola, sube el volumen, linterna, o lee la pantalla."
+                    spokenFeedback = "Puedes encadenar comandos como: abre WhatsApp, después busca el chat amor, dicta hola y dale enviar. Al terminar di listo."
                 )
 
                 is AgentAction.SpeakResponse -> ActionExecutionResult(true, action.message)
@@ -360,42 +430,74 @@ class AgentOrchestrator(
                 else -> executor.execute(action)
             }
 
+            if (lastResult.spokenFeedback.isNotBlank()) {
+                spokenSummaries.add(lastResult.spokenFeedback)
+            }
+
             if (!lastResult.success) break
-            // Brief pacing between multi-step LLM actions so UI transitions settle
-            if (plan.actions.size > 1) {
-                delay(250L)
+            if (plan.actions.size > 1 && action !is AgentAction.WaitForUi) {
+                delay(220L)
             }
         }
-        return lastResult
+
+        val combinedFeedback = if (plan.actions.size > 1 && lastResult.success) {
+            spokenSummaries.lastOrNull().orEmpty().ifBlank { "Secuencia completada." }
+        } else {
+            lastResult.spokenFeedback
+        }
+        return lastResult.copy(spokenFeedback = combinedFeedback)
+    }
+
+    private suspend fun enterActiveCommandMode(followUp: Boolean) {
+        isAwakeForCommand = true
+        isFollowUpSession = followUp
+        speechEngine.setListeningProfile(ListeningProfile.ACTIVE_COMMAND)
+        _runtime.update {
+            it.copy(
+                state = AgentState.ListeningCommand("", isFollowUpSession = followUp),
+                partialTranscript = "",
+                activeSpeechEngineLabel = speechEngine.engineName
+            )
+        }
+        scheduleCommandWindowTimeout()
+    }
+
+    private suspend fun finishCommandTurn(keepSessionAlive: Boolean) {
+        val running = _runtime.value.isServiceRunning
+        val settings = settingsFlow.value
+        if (!running) {
+            _runtime.update { it.copy(state = AgentState.Idle, partialTranscript = "") }
+            return
+        }
+
+        if (keepSessionAlive || !settings.wakeWordEnabled) {
+            enterActiveCommandMode(followUp = settings.wakeWordEnabled)
+        } else {
+            isAwakeForCommand = false
+            isFollowUpSession = false
+            commandWindowTimeoutJob?.cancel()
+            speechEngine.setListeningProfile(ListeningProfile.PASSIVE_WAKE_WORD)
+            _runtime.update {
+                it.copy(
+                    state = AgentState.WaitingForWakeWord(settings.wakeWord),
+                    partialTranscript = "",
+                    activeSpeechEngineLabel = speechEngine.engineName,
+                    localLlmAvailable = localLlmAvailableProvider(),
+                    localLlmProviderName = localLlmNameProvider()
+                )
+            }
+        }
     }
 
     private fun scheduleCommandWindowTimeout() {
         commandWindowTimeoutJob?.cancel()
-        val windowSec = settingsFlow.value.activeCommandWindowSeconds.coerceIn(3, 30)
+        if (!settingsFlow.value.wakeWordEnabled) return
+        val windowSec = settingsFlow.value.activeCommandWindowSeconds.coerceIn(4, 30)
         commandWindowTimeoutJob = scope.launch {
             delay(windowSec * 1000L)
             if (isAwakeForCommand && settingsFlow.value.wakeWordEnabled) {
-                isAwakeForCommand = false
-                restoreListeningState()
+                finishCommandTurn(keepSessionAlive = false)
             }
-        }
-    }
-
-    private fun restoreListeningState() {
-        val running = _runtime.value.isServiceRunning
-        val settings = settingsFlow.value
-        val nextState = when {
-            !running -> AgentState.Idle
-            settings.wakeWordEnabled && !isAwakeForCommand -> AgentState.WaitingForWakeWord(settings.wakeWord)
-            else -> AgentState.ListeningCommand("")
-        }
-        _runtime.update {
-            it.copy(
-                state = nextState,
-                partialTranscript = "",
-                localLlmAvailable = localLlmAvailableProvider(),
-                localLlmProviderName = localLlmNameProvider()
-            )
         }
     }
 

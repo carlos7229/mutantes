@@ -84,4 +84,36 @@ class RuleBasedSpanishInterpreterTest {
         val result = interpreter.interpret("resuélveme el mensaje que me mandó mamá y dile que llego luego")
         assertNull(result)
     }
+
+    @Test
+    fun `chains multi-step WhatsApp chat workflow in a single Spanish utterance`() = runTest {
+        val plan = interpreter.interpret(
+            "abre WhatsApp, cuando esto pase busca el chat amor, después dicta hola cómo estás y dale enviar"
+        )
+        assertNotNull(plan)
+        val actions = plan!!.actions
+        assertEquals(AgentAction.OpenApp("whatsapp"), actions[0])
+        assertEquals(true, actions[1] is AgentAction.WaitForUi)
+        assertEquals(AgentAction.SearchInApp("amor", openMatch = true), actions[2])
+        assertEquals(true, actions[3] is AgentAction.WaitForUi)
+        assertEquals(AgentAction.TypeText("hola cómo estás", submit = false), actions[4])
+        assertEquals(AgentAction.ClickElement("enviar", longClick = false), actions[5])
+    }
+
+    @Test
+    fun `corrects Vosk phonetic slips for app names and supports end-session commands`() = runTest {
+        val plan = interpreter.interpret("abre guasa y busca el chat amor")
+        assertNotNull(plan)
+        assertEquals(AgentAction.OpenApp("whatsapp"), plan!!.actions[0])
+        assertEquals(AgentAction.SearchInApp("amor", openMatch = true), plan.actions[2])
+
+        assertEquals(
+            listOf(AgentAction.EndConversationSession),
+            interpreter.interpret("listo")?.actions
+        )
+        assertEquals(
+            listOf(AgentAction.ClickElement("enviar", longClick = false)),
+            interpreter.interpret("dale enviar")?.actions
+        )
+    }
 }

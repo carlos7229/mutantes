@@ -15,7 +15,7 @@
     <!-- Allow setting alarms via standard system Intent -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
-    <!-- Discover launchable user apps without requiring broad QUERY_ALL_PACKAGES -->
+    <!-- Discover launchable user apps, local TTS, and on-device speech service (zero extra permissions) -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -23,6 +23,9 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
 

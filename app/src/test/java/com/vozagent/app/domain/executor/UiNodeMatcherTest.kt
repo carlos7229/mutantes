@@ -39,4 +39,21 @@ class UiNodeMatcherTest {
         val match = UiNodeMatcher.findBestMatch(nodes, "reproducir musica")
         assertNull(match)
     }
+
+    @Test
+    fun `matches bilingual Send button when user says enviar and excludes editable search box`() {
+        val sendNodes = listOf(
+            UiNodeInfo(id = "n_send", contentDescription = "Send", isClickable = true)
+        )
+        assertEquals("n_send", UiNodeMatcher.findBestMatch(sendNodes, "enviar")?.node?.id)
+
+        val chatNodes = listOf(
+            UiNodeInfo(id = "n_search_input", text = "amor", isEditable = true, isClickable = true),
+            UiNodeInfo(id = "n_chat_row", text = "Amor ❤️", isEditable = false, isClickable = true)
+        )
+        assertEquals(
+            "n_chat_row",
+            UiNodeMatcher.findBestMatch(chatNodes, "amor", excludeEditable = true)?.node?.id
+        )
+    }
 }

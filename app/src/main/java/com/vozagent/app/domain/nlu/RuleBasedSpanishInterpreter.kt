@@ -9,9 +9,10 @@ import com.vozagent.app.domain.model.UiScreenSnapshot
 import com.vozagent.app.domain.model.VolumeDirection
 
 /**
- * Ultra-fast (<5ms) deterministic Spanish NLU engine.
- * Acts as the primary fast-path in VozAgent's hybrid architecture so common device commands
- * execute immediately with zero LLM latency or battery overhead.
+ * Fast (<5ms) deterministic Spanish NLU engine with **multi-step command chaining**.
+ *
+ * Supports both single commands ("abre whatsapp") and chained natural Spanish workflows such as:
+ * "abre WhatsApp, cuando esto pase busca el chat amor, después dicta hola cómo estás y dale enviar"
  */
 class RuleBasedSpanishInterpreter : CommandInterpreter {
 
@@ -23,15 +24,101 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         """^(?:pon|poner|inicia|iniciar|crea|crear)?\s*(?:un\s+)?(?:temporizador|cuenta\s+regresiva|cronometro)\s+(?:de|por)\s+([a-z0-9\s]+?)\s*(segundos?|minutos?|horas?)(?:\s+(?:para|llamado)\s+(.+))?$"""
     )
 
+    // Explicit multi-step delimiters in natural Spanish
+    private val strongChainDelimiters = Regex(
+        """(?i)(?:\s*[,;.]\s*|\s+)(?:y\s+cuando\s+esto\s+pase|cuando\s+esto\s+pase|cuando\s+abra|cuando\s+se\s+abra|cuando\s+cargue|y\s+despu[eé]s|despu[eé]s|y\s+luego|luego|y\s+entonces|entonces|a\s+continuaci[oó]n|seguido\s+de|y\s+finalmente|finalmente)\s+"""
+    )
+
+    // Action-introducing conjunctions like "... y dale enviar", "... y busca el chat amor", "... y escribe hola"
+    private val actionConjunctionSplitter = Regex(
+        """(?i)\s+y\s+(?=(?:dale\s+a?\s*enviar|env[ií]a(?:lo)?|mand[aá](?:lo)?|abre|abrir|busca|buscar|encuentra|toca|tocar|pulsa|pulsar|presiona|escribe|escribir|escr[ií]bele|dicta|dictar|d[ií]ctale|dictarle|baja|sube|vuelve|volver|atras|atr[aá]s|inicio|lee|leer|silencia)\b)"""
+    )
+
     override suspend fun interpret(
         utterance: String,
         screenSnapshot: UiScreenSnapshot?
     ): AgentActionPlan? {
-        val raw = utterance.trim()
+        val correctedRaw = SpanishPhoneticCorrector.correct(utterance)
+        if (correctedRaw.isBlank()) return null
+
+        // 1. Try multi-step split first when chain connectors are present
+        val clauses = splitChainedClauses(correctedRaw)
+        if (clauses.size > 1) {
+            val combinedActions = mutableListOf<AgentAction>()
+            val summaries = mutableListOf<String>()
+
+            for ((index, clause) in clauses.withIndex()) {
+                val subPlan = interpretSingleClause(clause) ?: return null
+                combinedActions.addAll(subPlan.actions)
+                summaries.add(subPlan.summary)
+
+                // Automatically insert smart UI waits between chained steps when UI transitions happen
+                val hasNext = index < clauses.lastIndex
+                if (hasNext) {
+                    val lastAction = subPlan.actions.lastOrNull()
+                    when (lastAction) {
+                        is AgentAction.OpenApp -> combinedActions.add(
+                            AgentAction.WaitForUi(
+                                durationMs = 2000L,
+                                reason = "Esperando a que abra ${lastAction.appQuery}"
+                            )
+                        )
+
+                        is AgentAction.SearchInApp,
+                        is AgentAction.ClickElement -> combinedActions.add(
+                            AgentAction.WaitForUi(
+                                durationMs = 900L,
+                                reason = "Esperando carga de pantalla"
+                            )
+                        )
+
+                        else -> Unit
+                    }
+                }
+            }
+
+            if (combinedActions.isNotEmpty()) {
+                return AgentActionPlan(
+                    actions = combinedActions,
+                    source = InterpretationSource.RULE_ENGINE,
+                    confidence = 0.96f,
+                    summary = summaries.joinToString(" → "),
+                    rawUtterance = correctedRaw
+                )
+            }
+        }
+
+        // 2. Single command fast-path
+        return interpretSingleClause(correctedRaw)
+    }
+
+    internal fun splitChainedClauses(raw: String): List<String> {
+        val primary = strongChainDelimiters.split(raw)
+            .map { it.trim().trim(',', ';', '.') }
+            .filter { it.isNotBlank() }
+
+        val expanded = mutableListOf<String>()
+        for (segment in primary) {
+            val normSeg = SpanishTextNormalizer.normalize(segment)
+            // Keep "escribe y envia ..." intact as a single TypeText(submit=true) unless there is another clause
+            if (normSeg.startsWith("escribe y envia ") || normSeg.startsWith("escribir y enviar ")) {
+                expanded.add(segment)
+            } else {
+                val sub = actionConjunctionSplitter.split(segment)
+                    .map { it.trim().trim(',', ';', '.') }
+                    .filter { it.isNotBlank() }
+                expanded.addAll(sub)
+            }
+        }
+        return expanded
+    }
+
+    private fun interpretSingleClause(rawClause: String): AgentActionPlan? {
+        val raw = rawClause.trim()
         val norm = SpanishTextNormalizer.normalize(raw)
         if (norm.isBlank()) return null
 
-        // 1. Agent meta-commands
+        // 1. Agent meta-commands & end-of-conversation phrases
         matchAgentControl(norm, raw)?.let { return it }
 
         // 2. Global navigation (AccessibilityService global actions)
@@ -60,22 +147,31 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         matchAlarm(norm, raw)?.let { return it }
         matchTimer(norm, raw)?.let { return it }
 
-        // 8. Type / dictate text into focused input (preserve original capitalization from raw)
+        // 8. Quick "enviar / dale enviar" command (very common at end of chat workflow)
+        matchQuickSend(norm, raw)?.let { return it }
+
+        // 9. In-app chat / contact / item search (e.g. "busca el chat amor", "abre el chat mamá")
+        matchSearchInApp(norm, raw)?.let { return it }
+
+        // 10. Type / dictate text into focused input (preserve original capitalization from raw)
         matchTypeText(norm, raw)?.let { return it }
 
-        // 9. Click / tap / long-press UI elements by label
+        // 11. Click / tap / long-press UI elements by label
         matchClickElement(norm, raw)?.let { return it }
 
-        // 10. Open installed application
+        // 12. Open installed application
         matchOpenApp(norm, raw)?.let { return it }
 
-        // 11. Web search & Dialer
+        // 13. Web search & Dialer
         matchSearchOrDial(norm, raw)?.let { return it }
 
         return null
     }
 
     private fun matchAgentControl(norm: String, raw: String): AgentActionPlan? = when (norm) {
+        "listo", "gracias", "eso es todo", "nada mas", "termina", "terminar", "fin", "cerrar sesion" ->
+            plan(AgentAction.EndConversationSession, "Finalizar sesión activa", raw)
+
         "pausa", "pausar", "pausa escucha", "deja de escuchar", "silencio agente" ->
             plan(AgentAction.PauseListening, "Pausar escucha", raw)
 
@@ -89,6 +185,53 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
             plan(AgentAction.ShowHelp, "Mostrar comandos disponibles", raw)
 
         else -> null
+    }
+
+    private fun matchQuickSend(norm: String, raw: String): AgentActionPlan? = when (norm) {
+        "enviar", "envia", "envialo", "mandar", "manda", "mandalo",
+        "dale enviar", "dale a enviar", "darle enviar", "darle a enviar",
+        "envia el mensaje", "enviar mensaje", "manda el mensaje" ->
+            plan(AgentAction.ClickElement("enviar", longClick = false), "Enviar mensaje", raw)
+
+        else -> null
+    }
+
+    private fun matchSearchInApp(norm: String, raw: String): AgentActionPlan? {
+        val prefixes = listOf(
+            "busca el chat de ",
+            "buscar el chat de ",
+            "busca el chat ",
+            "buscar el chat ",
+            "abre el chat de ",
+            "abrir el chat de ",
+            "abre el chat ",
+            "abrir el chat ",
+            "entra al chat de ",
+            "entra al chat ",
+            "busca la conversacion de ",
+            "busca la conversacion ",
+            "busca al contacto ",
+            "busca el contacto ",
+            "busca a ",
+            "encuentra el chat ",
+            "encuentra a ",
+            "busca aqui ",
+            "buscar aqui ",
+            "busca en la app "
+        )
+        for (prefix in prefixes) {
+            if (norm.startsWith(prefix)) {
+                val target = norm.removePrefix(prefix).removeLeadingArticles()
+                if (target.isNotBlank()) {
+                    return plan(
+                        AgentAction.SearchInApp(query = target, openMatch = true),
+                        "Buscar y abrir \"$target\"",
+                        raw
+                    )
+                }
+            }
+        }
+        return null
     }
 
     private fun matchGlobalNavigation(norm: String, raw: String): AgentActionPlan? = when {
@@ -202,10 +345,20 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         val prefixes = listOf(
             "escribe y envia ",
             "escribir y enviar ",
+            "dicta y envia ",
+            "dictarle el texto ",
+            "dictale el texto ",
+            "dicta el texto ",
+            "escribe el texto ",
+            "escribele ",
+            "escribele ",
+            "dictale ",
+            "dictarle ",
             "escribe ",
             "escribir ",
             "dicta ",
             "dictar ",
+            "dile ",
             "ingresa ",
             "teclea "
         )
@@ -246,6 +399,11 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
             "haz clic en ",
             "hacer clic en ",
             "haz click en ",
+            "dale en ",
+            "dale a ",
+            "dale ",
+            "darle a ",
+            "darle ",
             "toca en ",
             "toca ",
             "tocar ",
@@ -305,7 +463,7 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
     }
 
     private fun matchSearchOrDial(norm: String, raw: String): AgentActionPlan? {
-        val searchPrefixes = listOf("busca en internet ", "busca ", "buscar ")
+        val searchPrefixes = listOf("busca en internet ", "busca en google ", "busca ", "buscar ")
         for (prefix in searchPrefixes) {
             if (norm.startsWith(prefix)) {
                 val query = extractOriginalPayload(raw, prefix.trim().split(" ").size)

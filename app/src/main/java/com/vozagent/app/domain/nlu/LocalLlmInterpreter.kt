@@ -142,6 +142,10 @@ class LocalLlmInterpreter(
         "type", "input" -> dto.text?.takeIf { it.isNotBlank() }?.let {
             AgentAction.TypeText(text = it, submit = dto.submit)
         }
+        "search_in_app" -> dto.target?.takeIf { it.isNotBlank() }?.let {
+            AgentAction.SearchInApp(query = it, openMatch = true)
+        }
+        "wait" -> AgentAction.WaitForUi(durationMs = (dto.seconds ?: 1).coerceIn(1, 5) * 1000L)
         "scroll", "swipe" -> {
             val dir = dto.direction?.uppercase()?.let { runCatching { ScrollDirection.valueOf(it) }.getOrNull() }
             dir?.let { AgentAction.Scroll(it) }

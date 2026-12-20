@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.vozagent.app.domain.model.AgentSettings
+import com.vozagent.app.domain.model.SpeechEngineMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +22,8 @@ private val Context.agentSettingsDataStore: DataStore<Preferences> by preference
 )
 
 /**
- * Local-only DataStore repository for VozAgent preferences and Financial/Privacy Shield rules.
+ * Local-only DataStore repository for VozAgent preferences, Speech Engine mode,
+ * Continuous Conversation Chaining, and Financial/Privacy Shield rules.
  */
 class AgentSettingsRepository(
     private val context: Context,
@@ -30,6 +32,8 @@ class AgentSettingsRepository(
     private object Keys {
         val WAKE_WORD = stringPreferencesKey("wake_word")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val CONTINUOUS_CONVERSATION_ENABLED = booleanPreferencesKey("continuous_conversation_enabled")
+        val SPEECH_ENGINE_MODE = stringPreferencesKey("speech_engine_mode")
         val TTS_FEEDBACK_ENABLED = booleanPreferencesKey("tts_feedback_enabled")
         val LOCAL_LLM_FALLBACK_ENABLED = booleanPreferencesKey("local_llm_fallback_enabled")
         val COMMAND_WINDOW_SECONDS = intPreferencesKey("command_window_seconds")
@@ -41,13 +45,19 @@ class AgentSettingsRepository(
 
     val settings: StateFlow<AgentSettings> = context.agentSettingsDataStore.data
         .map { prefs ->
+            val engineMode = prefs[Keys.SPEECH_ENGINE_MODE]
+                ?.let { runCatching { SpeechEngineMode.valueOf(it) }.getOrNull() }
+                ?: SpeechEngineMode.HYBRID_ON_DEVICE
+
             AgentSettings(
                 wakeWord = prefs[Keys.WAKE_WORD]?.takeIf { it.isNotBlank() }
                     ?: AgentSettings.DEFAULT_WAKE_WORD,
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
+                continuousConversationEnabled = prefs[Keys.CONTINUOUS_CONVERSATION_ENABLED] ?: true,
+                speechEngineMode = engineMode,
                 ttsFeedbackEnabled = prefs[Keys.TTS_FEEDBACK_ENABLED] ?: true,
                 localLlmFallbackEnabled = prefs[Keys.LOCAL_LLM_FALLBACK_ENABLED] ?: true,
-                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 8).coerceIn(3, 30),
+                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 12).coerceIn(4, 30),
                 financialShieldEnabled = prefs[Keys.FINANCIAL_SHIELD_ENABLED] ?: true,
                 strictAllowlistMode = prefs[Keys.STRICT_ALLOWLIST_MODE] ?: false,
                 customBlockedPackages = prefs[Keys.CUSTOM_BLOCKED_PACKAGES] ?: emptySet(),
@@ -70,6 +80,14 @@ class AgentSettingsRepository(
         context.agentSettingsDataStore.edit { it[Keys.WAKE_WORD_ENABLED] = enabled }
     }
 
+    suspend fun setContinuousConversationEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.CONTINUOUS_CONVERSATION_ENABLED] = enabled }
+    }
+
+    suspend fun setSpeechEngineMode(mode: SpeechEngineMode) {
+        context.agentSettingsDataStore.edit { it[Keys.SPEECH_ENGINE_MODE] = mode.name }
+    }
+
     suspend fun setTtsFeedbackEnabled(enabled: Boolean) {
         context.agentSettingsDataStore.edit { it[Keys.TTS_FEEDBACK_ENABLED] = enabled }
     }
@@ -80,7 +98,7 @@ class AgentSettingsRepository(
 
     suspend fun setActiveCommandWindowSeconds(seconds: Int) {
         context.agentSettingsDataStore.edit {
-            it[Keys.COMMAND_WINDOW_SECONDS] = seconds.coerceIn(3, 30)
+            it[Keys.COMMAND_WINDOW_SECONDS] = seconds.coerceIn(4, 30)
         }
     }
 

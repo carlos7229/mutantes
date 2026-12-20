@@ -95,6 +95,8 @@ fun VozAgentApp(
                 onDeleteModel = viewModel::deleteInstalledModel,
                 onUpdateWakeWord = viewModel::updateWakeWord,
                 onToggleWakeWord = viewModel::setWakeWordEnabled,
+                onToggleContinuousConversation = viewModel::setContinuousConversationEnabled,
+                onSelectSpeechEngineMode = viewModel::setSpeechEngineMode,
                 onToggleTts = viewModel::setTtsFeedbackEnabled,
                 onToggleLlmFallback = viewModel::setLocalLlmFallbackEnabled,
                 onToggleFinancialShield = viewModel::setFinancialShieldEnabled,

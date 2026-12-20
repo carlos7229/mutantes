@@ -5,7 +5,7 @@ import com.vozagent.app.domain.nlu.SpanishTextNormalizer
 
 /**
  * Pure-Kotlin fuzzy matcher that selects the best on-screen [UiNodeInfo] for a spoken target.
- * Prioritizes exact text matches, clickable elements, substring matches, and token similarity.
+ * Supports bilingual UI aliases (Spanish/English), clickable boosts, and optional editable exclusion.
  */
 object UiNodeMatcher {
 
@@ -14,20 +14,34 @@ object UiNodeMatcher {
         val score: Double
     )
 
+    private val queryAliases: Map<String, List<String>> = mapOf(
+        "enviar" to listOf("enviar", "send"),
+        "buscar" to listOf("buscar", "search", "preguntar a meta ai o buscar", "buscar..."),
+        "atras" to listOf("atras", "navegar hacia arriba", "back", "navigate up"),
+        "aceptar" to listOf("aceptar", "ok", "confirmar", "accept"),
+        "cancelar" to listOf("cancelar", "cancel"),
+        "mensaje" to listOf("mensaje", "escribe un mensaje", "message", "type a message")
+    )
+
     fun findBestMatch(
         nodes: List<UiNodeInfo>,
         rawQuery: String,
-        minimumScore: Double = 0.55
+        minimumScore: Double = 0.55,
+        excludeEditable: Boolean = false
     ): MatchCandidate? {
-        val query = SpanishTextNormalizer.normalize(rawQuery)
-        if (query.isBlank()) return null
+        val normQuery = SpanishTextNormalizer.normalize(rawQuery)
+        if (normQuery.isBlank()) return null
 
-        val queryTokens = query.split(" ").filter { it.isNotBlank() }.toSet()
+        val expandedQueries = queryAliases[normQuery] ?: listOf(normQuery)
+        val filteredNodes = if (excludeEditable) nodes.filterNot { it.isEditable } else nodes
 
-        return nodes
+        return filteredNodes
             .mapNotNull { node ->
-                val score = scoreNode(node, query, queryTokens)
-                if (score >= minimumScore) MatchCandidate(node, score) else null
+                val bestScore = expandedQueries.maxOfOrNull { q ->
+                    val qTokens = q.split(" ").filter { it.isNotBlank() }.toSet()
+                    scoreNode(node, q, qTokens)
+                } ?: 0.0
+                if (bestScore >= minimumScore) MatchCandidate(node, bestScore) else null
             }
             .maxByOrNull { it.score }
     }
@@ -67,7 +81,6 @@ object UiNodeMatcher {
             if (base > bestBaseScore) bestBaseScore = base
         }
 
-        // Small boost for directly clickable nodes so buttons win over nearby static headings
         val clickableBonus = if (node.isClickable) 0.06 else 0.0
         return (bestBaseScore + clickableBonus).coerceAtMost(1.06)
     }

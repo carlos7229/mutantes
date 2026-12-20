@@ -18,6 +18,7 @@ import com.vozagent.app.domain.model.UiNodeInfo
 import com.vozagent.app.domain.model.UiScreenSnapshot
 import com.vozagent.app.domain.security.GuardDecision
 import com.vozagent.app.domain.security.SensitiveAppGuard
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +60,9 @@ object AccessibilityBridge : AccessibilityGateway {
         }
     }
 
+    override fun currentPackageName(): String? =
+        serviceRef?.get()?.activeWindowPackageName()
+
     override fun captureScreenSnapshot(): UiScreenSnapshot? =
         serviceRef?.get()?.captureSnapshot()
 
@@ -75,6 +79,11 @@ object AccessibilityBridge : AccessibilityGateway {
     override fun typeTextInFocusedField(text: String, submit: Boolean): ActionExecutionResult {
         val service = serviceRef?.get() ?: return notConnectedResult()
         return service.typeIntoFocusedNode(text, submit)
+    }
+
+    override suspend fun searchInCurrentApp(query: String, openMatch: Boolean): ActionExecutionResult {
+        val service = serviceRef?.get() ?: return notConnectedResult()
+        return service.searchInActiveApp(query, openMatch)
     }
 
     override fun performScroll(direction: ScrollDirection): ActionExecutionResult {
@@ -95,12 +104,10 @@ object AccessibilityBridge : AccessibilityGateway {
 
 /**
  * Non-root AccessibilityService providing:
- * - Fail-safe Financial & Privacy Shield ([SensitiveAppGuard]) blocking inspection/gestures in banks, wallets & 2FA apps
- * - Universal password-field exclusion (`isPassword == true` is never read or typed into)
- * - Global navigation (Back, Home, Recents, Notifications, Quick Settings, Screenshot, Lock)
- * - Fuzzy tap & long-click on UI elements by spoken text (with gesture fallback)
- * - Dictation into non-password focused editable fields
- * - Smooth directional swipe gestures
+ * - Fail-safe Financial & Privacy Shield ([SensitiveAppGuard])
+ * - Universal password-field exclusion (`isPassword == true`)
+ * - Global navigation, fuzzy tap/long-press, dictation, swipe scroll
+ * - Multi-step In-App Search (finds & opens chats/items like WhatsApp chats automatically)
  */
 class VozAccessibilityService : AccessibilityService() {
 
@@ -113,14 +120,14 @@ class VozAccessibilityService : AccessibilityService() {
         // On-demand tree inspection keeps CPU & battery overhead near zero
     }
 
-    override fun onInterrupt() {
-        // Required override
-    }
+    override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         AccessibilityBridge.detach(this)
         super.onDestroy()
     }
+
+    fun activeWindowPackageName(): String? = rootInActiveWindow?.packageName?.toString()
 
     fun captureSnapshot(): UiScreenSnapshot? {
         val root = rootInActiveWindow ?: return null
@@ -184,52 +191,98 @@ class VozAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun clickMatchingNode(query: String, longClick: Boolean): ActionExecutionResult {
+    fun clickMatchingNode(
+        query: String,
+        longClick: Boolean,
+        excludeEditable: Boolean = false,
+        minimumScore: Double = 0.55
+    ): ActionExecutionResult {
         val root = rootInActiveWindow
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
 
         val indexed = collectIndexedNodes(root)
-        val best = UiNodeMatcher.findBestMatch(indexed.map { it.info }, query)
-            ?: return ActionExecutionResult(false, "No encontré \"$query\" en la pantalla.")
+        val best = UiNodeMatcher.findBestMatch(
+            nodes = indexed.map { it.info },
+            rawQuery = query,
+            minimumScore = minimumScore,
+            excludeEditable = excludeEditable
+        ) ?: return ActionExecutionResult(false, "No encontré \"$query\" en la pantalla.")
 
         val targetEntry = indexed.firstOrNull { it.info.id == best.node.id }
             ?: return ActionExecutionResult(false, "El elemento \"$query\" ya no está visible.")
 
-        val actionType = if (longClick) {
-            AccessibilityNodeInfo.ACTION_LONG_CLICK
-        } else {
-            AccessibilityNodeInfo.ACTION_CLICK
+        val clicked = clickNodeOrGesture(targetEntry.rawNode, longClick)
+        if (clicked) {
+            val verb = if (longClick) "Mantuve presionado" else "Toqué"
+            return ActionExecutionResult(true, "$verb ${best.node.displayLabel}.")
         }
-
-        var current: AccessibilityNodeInfo? = targetEntry.rawNode
-        var depth = 0
-        while (current != null && depth <= 4) {
-            val supportsAction = if (longClick) current.isLongClickable else current.isClickable
-            if (supportsAction && current.performAction(actionType)) {
-                val verb = if (longClick) "Mantuve presionado" else "Toqué"
-                return ActionExecutionResult(true, "$verb ${best.node.displayLabel}.")
-            }
-            current = current.parent
-            depth++
-        }
-
-        val bounds = Rect()
-        targetEntry.rawNode.getBoundsInScreen(bounds)
-        if (!bounds.isEmpty) {
-            val tapped = dispatchTapGesture(
-                x = bounds.exactCenterX(),
-                y = bounds.exactCenterY(),
-                durationMs = if (longClick) 650L else 80L
-            )
-            if (tapped) {
-                val verb = if (longClick) "Mantuve presionado" else "Toqué"
-                return ActionExecutionResult(true, "$verb ${best.node.displayLabel}.")
-            }
-        }
-
         return ActionExecutionResult(false, "Encontré \"${best.node.displayLabel}\", pero no respondió al toque.")
+    }
+
+    /**
+     * Multi-step in-app search (ideal for WhatsApp, Telegram, Contacts, Settings, etc.):
+     * 1. If the target (e.g. chat "Amor") is already visible on screen, tap it immediately.
+     * 2. Otherwise locate and tap the in-app Search button/bar ("Buscar" / "Search" / Meta AI search bar).
+     * 3. Type the query into the focused search input.
+     * 4. Wait briefly for results and tap the best non-editable matching item.
+     */
+    suspend fun searchInActiveApp(query: String, openMatch: Boolean): ActionExecutionResult {
+        val initialRoot = rootInActiveWindow
+            ?: return ActionExecutionResult(false, "No puedo leer la aplicación actual.")
+
+        checkActiveWindowBlocked(initialRoot)?.let { return it }
+
+        // Fast-path: target chat/contact is already visible right in the current list
+        val directVisible = clickMatchingNode(
+            query = query,
+            longClick = false,
+            excludeEditable = true,
+            minimumScore = 0.80
+        )
+        if (directVisible.success) {
+            return ActionExecutionResult(true, "Abrí $query.")
+        }
+
+        // Step 1: Open in-app search field or tap search icon/bar
+        val hasEditableAlready = collectIndexedNodes(initialRoot).any { it.info.isEditable }
+        if (!hasEditableAlready) {
+            val tappedSearch = clickMatchingNode("buscar", longClick = false, minimumScore = 0.58)
+            if (!tappedSearch.success) {
+                return ActionExecutionResult(
+                    false,
+                    "No encontré \"$query\" ni el botón de búsqueda en esta pantalla."
+                )
+            }
+            delay(500L)
+        }
+
+        // Step 2: Type search query into the search field
+        val typed = typeIntoFocusedNode(query, submit = false)
+        if (!typed.success) {
+            return ActionExecutionResult(false, "Abrí la búsqueda, pero no pude escribir \"$query\".")
+        }
+
+        if (!openMatch) {
+            return ActionExecutionResult(true, "Buscando $query.")
+        }
+
+        // Step 3: Wait for filtered results (up to 1.4s in two quick polls) and tap the non-editable match
+        repeat(3) { attempt ->
+            delay(if (attempt == 0) 650L else 450L)
+            val openResult = clickMatchingNode(
+                query = query,
+                longClick = false,
+                excludeEditable = true,
+                minimumScore = 0.62
+            )
+            if (openResult.success) {
+                return ActionExecutionResult(true, "Encontré y abrí $query.")
+            }
+        }
+
+        return ActionExecutionResult(false, "Busqué \"$query\", pero no encontré un resultado para abrir.")
     }
 
     fun typeIntoFocusedNode(text: String, submit: Boolean): ActionExecutionResult {
@@ -246,12 +299,11 @@ class VozAccessibilityService : AccessibilityService() {
             )
         }
 
+        val indexed = collectIndexedNodes(root)
         val focusedEditable = rawFocused
             ?.takeIf { it.isEditable && !it.isPassword }
-            ?: collectIndexedNodes(root)
-                .firstOrNull { it.info.isEditable && it.info.isFocused }?.rawNode
-            ?: collectIndexedNodes(root)
-                .firstOrNull { it.info.isEditable }?.rawNode
+            ?: indexed.firstOrNull { it.info.isEditable && it.info.isFocused }?.rawNode
+            ?: indexed.firstOrNull { it.info.isEditable }?.rawNode
             ?: return ActionExecutionResult(false, "No hay ningún campo de texto activo en pantalla.")
 
         if (focusedEditable.isPassword) {
@@ -260,6 +312,10 @@ class VozAccessibilityService : AccessibilityService() {
                 "Por seguridad, VozAgent no escribe ni lee campos de contraseña."
             )
         }
+
+        // Ensure focus before setting text so apps like WhatsApp show the Send button immediately
+        focusedEditable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        focusedEditable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -270,15 +326,11 @@ class VozAccessibilityService : AccessibilityService() {
         }
 
         if (submit) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val imeSubmitted = focusedEditable.performAction(
+            val clickedSend = clickMatchingNode("enviar", longClick = false, excludeEditable = true)
+            if (!clickedSend.success && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                focusedEditable.performAction(
                     AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
                 )
-                if (!imeSubmitted) {
-                    clickMatchingNode("enviar", longClick = false)
-                }
-            } else {
-                clickMatchingNode("enviar", longClick = false)
             }
             return ActionExecutionResult(true, "Escribí y envié: $text")
         }
@@ -340,6 +392,36 @@ class VozAccessibilityService : AccessibilityService() {
         return ActionExecutionResult(true, summary, detail = visibleLabels.joinToString(" | "))
     }
 
+    private fun clickNodeOrGesture(target: AccessibilityNodeInfo, longClick: Boolean): Boolean {
+        val actionType = if (longClick) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
+        }
+
+        var current: AccessibilityNodeInfo? = target
+        var depth = 0
+        while (current != null && depth <= 5) {
+            val supportsAction = if (longClick) current.isLongClickable else current.isClickable
+            if (supportsAction && current.performAction(actionType)) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+
+        val bounds = Rect()
+        target.getBoundsInScreen(bounds)
+        if (!bounds.isEmpty) {
+            return dispatchTapGesture(
+                x = bounds.exactCenterX(),
+                y = bounds.exactCenterY(),
+                durationMs = if (longClick) 650L else 80L
+            )
+        }
+        return false
+    }
+
     private fun checkActiveWindowBlocked(root: AccessibilityNodeInfo): ActionExecutionResult? {
         val pkg = root.packageName?.toString()
         val decision = AccessibilityBridge.currentGuard()
@@ -368,7 +450,6 @@ class VozAccessibilityService : AccessibilityService() {
             val (node, depth) = queue.removeFirst()
             if (depth > MAX_DEPTH) continue
 
-            // Never inspect or expose password fields anywhere in Android
             if (node.isPassword) continue
 
             val text = node.text?.toString()?.trim()

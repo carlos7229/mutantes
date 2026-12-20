@@ -59,16 +59,11 @@ class VozListeningService : Service() {
             }
 
             else -> {
-                promoteToForeground("Preparando motor local Vosk...")
+                promoteToForeground("Preparando motor de voz local...")
                 serviceScope.launch {
                     val modelDir = container.modelManager.ensureBundledModelInstalled().getOrNull()
                         ?: container.modelManager.findInstalledModelDir()
-
-                    if (modelDir == null) {
-                        updateNotification("Modelo Vosk no instalado. Importa el ZIP en Ajustes.")
-                        stopSelf()
-                        return@launch
-                    }
+                        ?: java.io.File(filesDir, "vosk_models")
 
                     val result = container.orchestrator.startVoiceSession(modelDir)
                     requestQuickTileRefresh()
@@ -105,9 +100,12 @@ class VozListeningService : Service() {
                 val text = when (val st = snapshot.state) {
                     AgentState.Idle -> "En espera"
                     is AgentState.LoadingModel -> st.message
-                    is AgentState.WaitingForWakeWord -> "Esperando \"${st.wakeWord}\" (100% offline)"
-                    is AgentState.ListeningCommand ->
-                        if (st.partialText.isBlank()) "Escuchando comando..." else "«${st.partialText}»"
+                    is AgentState.WaitingForWakeWord -> "Esperando \"${st.wakeWord}\" (offline)"
+                    is AgentState.ListeningCommand -> when {
+                        st.partialText.isNotBlank() -> "«${st.partialText}»"
+                        st.isFollowUpSession -> "Sesión activa · Di el siguiente paso o \"listo\""
+                        else -> "Escuchando comando..."
+                    }
                     is AgentState.Processing -> "Interpretando: ${st.utterance}"
                     is AgentState.Executing -> "Ejecutando: ${st.actionSummary}"
                     is AgentState.Error -> "Error: ${st.message}"

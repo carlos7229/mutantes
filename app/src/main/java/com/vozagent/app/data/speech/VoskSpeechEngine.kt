@@ -2,6 +2,7 @@ package com.vozagent.app.data.speech
 
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
 import com.vozagent.app.domain.model.SpeechEvent
+import com.vozagent.app.domain.nlu.SpanishPhoneticCorrector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
@@ -24,18 +25,25 @@ import org.vosk.android.SpeechService
 import java.io.File
 
 @Serializable
+private data class VoskAlternative(
+    val text: String = "",
+    val confidence: Float = 0f
+)
+
+@Serializable
 private data class VoskHypothesis(
     val text: String = "",
-    val partial: String = ""
+    val partial: String = "",
+    val alternatives: List<VoskAlternative> = emptyList()
 )
 
 /**
  * 100% offline Spanish Speech-to-Text engine backed by Alpha Cephei Vosk.
- * Zero dependency on Google Speech Services or network connectivity.
+ * Enhanced with N-best alternatives (`setMaxAlternatives(3)`) and Spanish/LATAM phonetic correction.
  */
 class VoskSpeechEngine : SpeechRecognitionEngine {
 
-    override val engineName: String = "Vosk Offline (16 kHz)"
+    override val engineName: String = "Vosk Offline (16 kHz · N-best)"
 
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -61,22 +69,16 @@ class VoskSpeechEngine : SpeechRecognitionEngine {
         override fun onPartialResult(hypothesis: String?) {
             val partial = parsePartial(hypothesis)
             if (partial.isNotBlank()) {
-                _events.tryEmit(SpeechEvent.PartialResult(partial))
+                _events.tryEmit(SpeechEvent.PartialResult(SpanishPhoneticCorrector.correct(partial)))
             }
         }
 
         override fun onResult(hypothesis: String?) {
-            val text = parseText(hypothesis)
-            if (text.isNotBlank()) {
-                _events.tryEmit(SpeechEvent.FinalResult(text))
-            }
+            emitFinal(hypothesis)
         }
 
         override fun onFinalResult(hypothesis: String?) {
-            val text = parseText(hypothesis)
-            if (text.isNotBlank()) {
-                _events.tryEmit(SpeechEvent.FinalResult(text))
-            }
+            emitFinal(hypothesis)
         }
 
         override fun onError(exception: Exception?) {
@@ -126,7 +128,9 @@ class VoskSpeechEngine : SpeechRecognitionEngine {
                 if (_isListening.value && speechService != null) return@runCatching
 
                 stopInternal()
-                val recognizer = Recognizer(activeModel, SAMPLE_RATE_HZ)
+                val recognizer = Recognizer(activeModel, SAMPLE_RATE_HZ).apply {
+                    runCatching { setMaxAlternatives(MAX_ALTERNATIVES) }
+                }
                 val service = SpeechService(recognizer, SAMPLE_RATE_HZ)
                 speechService = service
                 service.startListening(recognitionListener)
@@ -163,19 +167,40 @@ class VoskSpeechEngine : SpeechRecognitionEngine {
         _isListening.value = false
     }
 
+    private fun emitFinal(rawJson: String?) {
+        val candidates = parseFinalCandidates(rawJson)
+        if (candidates.isEmpty()) return
+        _events.tryEmit(
+            SpeechEvent.FinalResult(
+                text = candidates.first(),
+                alternatives = candidates.drop(1)
+            )
+        )
+    }
+
     private fun parsePartial(rawJson: String?): String {
         if (rawJson.isNullOrBlank()) return ""
         return runCatching { json.decodeFromString<VoskHypothesis>(rawJson).partial.trim() }
             .getOrDefault("")
     }
 
-    private fun parseText(rawJson: String?): String {
-        if (rawJson.isNullOrBlank()) return ""
-        return runCatching { json.decodeFromString<VoskHypothesis>(rawJson).text.trim() }
-            .getOrDefault("")
+    private fun parseFinalCandidates(rawJson: String?): List<String> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val parsed = json.decodeFromString<VoskHypothesis>(rawJson)
+            val fromAlts = parsed.alternatives
+                .map { SpanishPhoneticCorrector.correct(it.text) }
+                .filter { it.isNotBlank() }
+            val primary = SpanishPhoneticCorrector.correct(parsed.text)
+            buildList {
+                if (primary.isNotBlank()) add(primary)
+                addAll(fromAlts)
+            }.distinct()
+        }.getOrDefault(emptyList())
     }
 
     companion object {
         private const val SAMPLE_RATE_HZ = 16000.0f
+        private const val MAX_ALTERNATIVES = 3
     }
 }

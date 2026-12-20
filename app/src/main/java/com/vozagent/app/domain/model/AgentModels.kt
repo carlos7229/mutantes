@@ -7,9 +7,12 @@ import kotlinx.serialization.Serializable
  */
 sealed interface AgentState {
     data object Idle : AgentState
-    data class LoadingModel(val message: String = "Cargando modelo Vosk...") : AgentState
+    data class LoadingModel(val message: String = "Cargando modelo local...") : AgentState
     data class WaitingForWakeWord(val wakeWord: String) : AgentState
-    data class ListeningCommand(val partialText: String = "") : AgentState
+    data class ListeningCommand(
+        val partialText: String = "",
+        val isFollowUpSession: Boolean = false
+    ) : AgentState
     data class Processing(val utterance: String) : AgentState
     data class Executing(val actionSummary: String) : AgentState
     data class Error(val message: String) : AgentState
@@ -21,9 +24,22 @@ sealed interface AgentState {
 sealed interface SpeechEvent {
     data object Ready : SpeechEvent
     data class PartialResult(val text: String) : SpeechEvent
-    data class FinalResult(val text: String) : SpeechEvent
+    data class FinalResult(
+        val text: String,
+        val alternatives: List<String> = emptyList()
+    ) : SpeechEvent
     data class Error(val message: String) : SpeechEvent
     data object Stopped : SpeechEvent
+}
+
+@Serializable
+enum class SpeechEngineMode {
+    /** Vosk listens continuously for wake word; Android On-Device STT captures commands/dictation with high accuracy. */
+    HYBRID_ON_DEVICE,
+    /** Uses Android's built-in on-device/offline recognizer exclusively. */
+    SYSTEM_OFFLINE_ONLY,
+    /** Uses Alpha Cephei Vosk exclusively (100% independent of system speech services). */
+    VOSK_ONLY
 }
 
 @Serializable
@@ -74,6 +90,12 @@ sealed interface AgentAction {
     data class TypeText(val text: String, val submit: Boolean = false) : AgentAction
 
     @Serializable
+    data class SearchInApp(val query: String, val openMatch: Boolean = true) : AgentAction
+
+    @Serializable
+    data class WaitForUi(val durationMs: Long = 1500L, val reason: String = "Esperando pantalla") : AgentAction
+
+    @Serializable
     data class Scroll(val direction: ScrollDirection) : AgentAction
 
     @Serializable
@@ -99,6 +121,9 @@ sealed interface AgentAction {
 
     @Serializable
     data class DialNumber(val query: String) : AgentAction
+
+    @Serializable
+    data object EndConversationSession : AgentAction
 
     @Serializable
     data object PauseListening : AgentAction
@@ -177,9 +202,11 @@ data class CommandExecutionRecord(
 data class AgentSettings(
     val wakeWord: String = DEFAULT_WAKE_WORD,
     val wakeWordEnabled: Boolean = true,
+    val continuousConversationEnabled: Boolean = true,
+    val speechEngineMode: SpeechEngineMode = SpeechEngineMode.HYBRID_ON_DEVICE,
     val ttsFeedbackEnabled: Boolean = true,
     val localLlmFallbackEnabled: Boolean = true,
-    val activeCommandWindowSeconds: Int = 8,
+    val activeCommandWindowSeconds: Int = 12,
     val financialShieldEnabled: Boolean = true,
     val strictAllowlistMode: Boolean = false,
     val customBlockedPackages: Set<String> = emptySet(),
@@ -192,7 +219,7 @@ data class AgentSettings(
 
 /**
  * Immutable runtime snapshot exposed by [com.vozagent.app.domain.orchestrator.AgentOrchestrator]
- * to Compose UI, ForegroundService notifications, and optional floating overlay.
+ * to Compose UI, ForegroundService notifications, and Quick Settings Tile.
  */
 data class AgentRuntimeSnapshot(
     val state: AgentState = AgentState.Idle,
@@ -201,6 +228,8 @@ data class AgentRuntimeSnapshot(
     val lastFeedback: String = "",
     val isServiceRunning: Boolean = false,
     val isAccessibilityConnected: Boolean = false,
+    val activeSpeechEngineLabel: String = "Híbrido (Vosk + On-Device)",
+    val onDeviceSttAvailable: Boolean = false,
     val localLlmAvailable: Boolean = false,
     val localLlmProviderName: String = "Sin modelo LLM cargado",
     val history: List<CommandExecutionRecord> = emptyList()
