@@ -21,11 +21,11 @@ import java.io.File
 
 /**
  * Dual-engine coordinator that combines:
- * - **Vosk Offline (with constrained wake-word grammar)**: 24/7 beep-free, ultra-fast wake-word spotting.
+ * - **Vosk Offline (constrained wake-word grammar)**: 24/7 beep-free wake-word detection.
  * - **Android On-Device Neural STT**: High-accuracy Spanish command, chaining & dictation capture.
  *
- * Guarantees strict mutual exclusion on the Android microphone and automatically reacts to
- * live settings changes (wake word phrase or engine mode).
+ * Strictly releases the previous microphone owner BEFORE opening the next one (zero AudioRecord collision),
+ * pauses the active mic cleanly during TTS prompts, and exposes the real live active backend label.
  */
 class HybridSpeechEngine(
     scope: CoroutineScope,
@@ -39,12 +39,32 @@ class HybridSpeechEngine(
     override val isOnDeviceSystemAvailable: Boolean
         get() = onDeviceEngine.isOnDeviceSystemAvailable
 
+    private enum class ActiveBackend { NONE, VOSK, ON_DEVICE }
+
+    @Volatile
+    private var activeBackend: ActiveBackend = ActiveBackend.NONE
+    private var desiredProfile: ListeningProfile = ListeningProfile.PASSIVE_WAKE_WORD
+    private var sessionActive: Boolean = false
+    @Volatile
+    private var isMutedForTts: Boolean = false
+    private var lastFallbackNotice: String? = null
+
     override val engineName: String
-        get() = when (settingsFlow.value.speechEngineMode) {
-            SpeechEngineMode.HYBRID_ON_DEVICE ->
-                if (isOnDeviceSystemAvailable) "Híbrido (Vosk Wake-Word + Android On-Device)" else "Vosk Offline (Gramática + N-best)"
-            SpeechEngineMode.SYSTEM_OFFLINE_ONLY -> onDeviceEngine.engineName
-            SpeechEngineMode.VOSK_ONLY -> voskEngine.engineName
+        get() = when {
+            activeBackend == ActiveBackend.ON_DEVICE -> onDeviceEngine.engineName
+            activeBackend == ActiveBackend.VOSK && desiredProfile == ListeningProfile.PASSIVE_WAKE_WORD ->
+                if (settingsFlow.value.speechEngineMode == SpeechEngineMode.HYBRID_ON_DEVICE && isOnDeviceSystemAvailable) {
+                    "Híbrido · Vosk (Wake-Word) → ${onDeviceEngine.engineName}"
+                } else {
+                    "Vosk Offline (Wake-Word)"
+                }
+            activeBackend == ActiveBackend.VOSK && lastFallbackNotice != null ->
+                "Vosk Respaldo (${lastFallbackNotice})"
+            settingsFlow.value.speechEngineMode == SpeechEngineMode.HYBRID_ON_DEVICE && isOnDeviceSystemAvailable ->
+                "Híbrido · Vosk + ${onDeviceEngine.engineName}"
+            settingsFlow.value.speechEngineMode == SpeechEngineMode.SYSTEM_OFFLINE_ONLY ->
+                onDeviceEngine.engineName
+            else -> voskEngine.engineName
         }
 
     private val _isModelLoaded = MutableStateFlow(false)
@@ -60,15 +80,6 @@ class HybridSpeechEngine(
     )
     override val events: Flow<SpeechEvent> = _events.asSharedFlow()
 
-    private enum class ActiveBackend { NONE, VOSK, ON_DEVICE }
-
-    private var activeBackend: ActiveBackend = ActiveBackend.NONE
-    private var desiredProfile: ListeningProfile = ListeningProfile.PASSIVE_WAKE_WORD
-    private var sessionActive: Boolean = false
-    @Volatile
-    private var isMutedForTts: Boolean = false
-    private var lastModelDir: File? = null
-
     init {
         scope.launch {
             voskEngine.events.collect { event ->
@@ -83,6 +94,7 @@ class HybridSpeechEngine(
             onDeviceEngine.events.collect { event ->
                 if (activeBackend == ActiveBackend.ON_DEVICE && !isMutedForTts) {
                     if (event is SpeechEvent.Error && sessionActive && voskEngine.isModelLoaded.value) {
+                        lastFallbackNotice = event.message
                         switchBackendLocked(ActiveBackend.VOSK)
                     } else if (event !is SpeechEvent.Stopped || !sessionActive) {
                         _events.tryEmit(event)
@@ -90,14 +102,14 @@ class HybridSpeechEngine(
                 }
             }
         }
-        // Automatically update Vosk wake-word grammar or switch backend if settings change mid-session
         scope.launch {
             settingsFlow.collect { settings ->
                 mutex.withLock {
                     if (!sessionActive) return@withLock
-                    applyVoskGrammarForProfile(desiredProfile, settings)
                     val target = resolveBackend(desiredProfile)
-                    if (target != activeBackend) {
+                    if (target == ActiveBackend.VOSK && activeBackend == ActiveBackend.VOSK) {
+                        applyVoskGrammarForProfile(desiredProfile, settings)
+                    } else if (target != activeBackend) {
                         switchBackendInternal(target)
                     }
                 }
@@ -105,23 +117,32 @@ class HybridSpeechEngine(
         }
     }
 
+    /**
+     * Releases the active microphone completely while TTS speaks so:
+     * 1. VozAgent never captures its own spoken questions.
+     * 2. If switching from Vosk → Android On-Device right after "Te escucho", AudioRecord is ALREADY
+     *    fully released by the time TTS finishes (zero AudioRecord collision!).
+     */
     override suspend fun setMutedForTts(muted: Boolean) {
         isMutedForTts = muted
         mutex.withLock {
             if (!sessionActive) return
-            if (activeBackend == ActiveBackend.ON_DEVICE) {
-                if (muted) {
+            if (muted) {
+                if (activeBackend == ActiveBackend.VOSK) {
+                    voskEngine.stopListening()
+                } else if (activeBackend == ActiveBackend.ON_DEVICE) {
                     onDeviceEngine.stopListening()
-                } else {
-                    delay(120L)
-                    onDeviceEngine.startListening()
                 }
+                activeBackend = ActiveBackend.NONE
+            } else {
+                delay(150L)
+                val target = resolveBackend(desiredProfile)
+                switchBackendInternal(target)
             }
         }
     }
 
     override suspend fun loadModel(modelDirectory: File): Result<Unit> = mutex.withLock {
-        lastModelDir = modelDirectory
         val mode = settingsFlow.value.speechEngineMode
         if (mode == SpeechEngineMode.SYSTEM_OFFLINE_ONLY && isOnDeviceSystemAvailable) {
             if (modelDirectory.exists()) {
@@ -146,7 +167,7 @@ class HybridSpeechEngine(
 
     override suspend fun startListening(): Result<Unit> = mutex.withLock {
         sessionActive = true
-        applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
+        lastFallbackNotice = null
         val target = resolveBackend(desiredProfile)
         switchBackendInternal(target)
     }
@@ -154,11 +175,14 @@ class HybridSpeechEngine(
     override suspend fun setListeningProfile(profile: ListeningProfile) {
         mutex.withLock {
             desiredProfile = profile
-            applyVoskGrammarForProfile(profile, settingsFlow.value)
             if (!sessionActive) return
+            if (isMutedForTts) return // Will start with the right backend as soon as TTS unmutes!
+
             val target = resolveBackend(profile)
             if (target != activeBackend) {
                 switchBackendInternal(target)
+            } else if (target == ActiveBackend.VOSK) {
+                applyVoskGrammarForProfile(profile, settingsFlow.value)
             }
         }
     }
@@ -166,6 +190,7 @@ class HybridSpeechEngine(
     override suspend fun stopListening() {
         mutex.withLock {
             sessionActive = false
+            isMutedForTts = false
             activeBackend = ActiveBackend.NONE
             voskEngine.stopListening()
             onDeviceEngine.stopListening()
@@ -176,6 +201,7 @@ class HybridSpeechEngine(
 
     override fun release() {
         sessionActive = false
+        isMutedForTts = false
         activeBackend = ActiveBackend.NONE
         voskEngine.release()
         onDeviceEngine.release()
@@ -215,7 +241,7 @@ class HybridSpeechEngine(
     }
 
     private suspend fun switchBackendLocked(target: ActiveBackend) = mutex.withLock {
-        if (sessionActive) {
+        if (sessionActive && !isMutedForTts) {
             switchBackendInternal(target)
         }
     }
@@ -226,14 +252,22 @@ class HybridSpeechEngine(
             return Result.failure(IllegalStateException("No hay ningún motor de reconocimiento de voz disponible."))
         }
 
+        // Release current mic holder completely BEFORE starting the other engine
         if (activeBackend == ActiveBackend.VOSK && target != ActiveBackend.VOSK) {
             activeBackend = ActiveBackend.NONE
             voskEngine.stopListening()
-            delay(140L)
+            delay(280L)
         } else if (activeBackend == ActiveBackend.ON_DEVICE && target != ActiveBackend.ON_DEVICE) {
             activeBackend = ActiveBackend.NONE
             onDeviceEngine.stopListening()
-            delay(140L)
+            delay(280L)
+        }
+
+        // Configure Vosk grammar ONLY when Vosk is actually the target backend (never restart Vosk before handing off to On-Device!)
+        if (target == ActiveBackend.VOSK) {
+            applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
+        } else {
+            lastFallbackNotice = null
         }
 
         activeBackend = target
@@ -244,6 +278,8 @@ class HybridSpeechEngine(
         }
 
         if (startResult.isFailure && target == ActiveBackend.ON_DEVICE && voskEngine.isModelLoaded.value) {
+            lastFallbackNotice = startResult.exceptionOrNull()?.message ?: "Fallback a Vosk"
+            applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
             activeBackend = ActiveBackend.VOSK
             val fallback = voskEngine.startListening()
             _isListening.value = fallback.isSuccess

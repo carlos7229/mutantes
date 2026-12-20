@@ -148,6 +148,16 @@ fun DashboardScreen(
                     textAlign = TextAlign.Center
                 )
 
+                if (runtime.isServiceRunning) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Motor activo: ${runtime.activeSpeechEngineLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
                 val transcript = runtime.partialTranscript.ifBlank { runtime.lastUtterance }
                 if (transcript.isNotBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))

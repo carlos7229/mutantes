@@ -7,6 +7,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
@@ -28,8 +30,8 @@ import java.util.Locale
  * High-accuracy local Speech-to-Text engine backed by Android's On-Device SpeechRecognizer
  * (`createOnDeviceSpeechRecognizer` on Android 12+ / API 31+, or offline-preferred recognizer on API 26–30).
  *
- * Requires ZERO INTERNET permission in VozAgent and achieves dramatically higher accuracy
- * for Colombian/LATAM Spanish dictation, names, and multi-step chained voice requests.
+ * Automatically probes installed on-device Spanish locales (es-CO → es-419 → es-US → es-ES)
+ * and retries transient AudioRecord handoff errors before reporting failure.
  */
 class AndroidOnDeviceSpeechEngine(
     private val context: Context
@@ -40,13 +42,19 @@ class AndroidOnDeviceSpeechEngine(
     override val isOnDeviceSystemAvailable: Boolean
         get() = checkAvailability()
 
+    @Volatile
+    private var activeLanguageTag: String = defaultSpanishLocaleTag()
+    private val spanishFallbacks = listOf("es-CO", "es-419", "es-MX", "es-US", "es-ES")
+    private var fallbackLocaleIndex: Int = 0
+    private var consecutiveAudioErrors: Int = 0
+
     override val engineName: String
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         ) {
-            "Android On-Device Neural STT (es-CO)"
+            "Android On-Device ($activeLanguageTag)"
         } else {
-            "Android Offline SpeechRecognizer"
+            "Android Offline ($activeLanguageTag)"
         }
 
     private val _isModelLoaded = MutableStateFlow(true)
@@ -66,8 +74,13 @@ class AndroidOnDeviceSpeechEngine(
     private var shouldKeepListening: Boolean = false
     private var restartRunnable: Runnable? = null
 
+    init {
+        probeInstalledSpanishOnDeviceLocale()
+    }
+
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            consecutiveAudioErrors = 0
             _isListening.value = true
             _events.tryEmit(SpeechEvent.Ready)
         }
@@ -86,6 +99,7 @@ class AndroidOnDeviceSpeechEngine(
         }
 
         override fun onResults(results: Bundle?) {
+            consecutiveAudioErrors = 0
             val matches = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.map { SpanishPhoneticCorrector.correct(it) }
@@ -102,22 +116,51 @@ class AndroidOnDeviceSpeechEngine(
                 )
             }
             if (shouldKeepListening) {
-                scheduleRestart(delayMs = 300L)
+                scheduleRestart(delayMs = 320L)
             } else {
                 _isListening.value = false
             }
         }
 
         override fun onError(error: Int) {
+            if (!shouldKeepListening) {
+                _isListening.value = false
+                return
+            }
+
+            // 1. If the requested Spanish dialect isn't installed on-device, cycle through other Spanish packs
+            if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+            ) {
+                if (fallbackLocaleIndex < spanishFallbacks.size) {
+                    val nextTag = spanishFallbacks[fallbackLocaleIndex++]
+                    if (nextTag != activeLanguageTag) {
+                        activeLanguageTag = nextTag
+                        destroyRecognizerOnMain()
+                        scheduleRestart(delayMs = 200L)
+                        return
+                    }
+                }
+            }
+
+            // 2. Transient AudioRecord handoff error right after Vosk stops: retry up to 2 times cleanly
+            if (error == SpeechRecognizer.ERROR_AUDIO && consecutiveAudioErrors < 2) {
+                consecutiveAudioErrors++
+                destroyRecognizerOnMain()
+                scheduleRestart(delayMs = 380L)
+                return
+            }
+
+            // 3. Normal recoverable silence / busy errors
             val recoverable = error == SpeechRecognizer.ERROR_NO_MATCH ||
                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                 error == SpeechRecognizer.ERROR_CLIENT ||
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
 
-            if (recoverable && shouldKeepListening) {
-                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 550L else 280L
+            if (recoverable) {
+                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 500L else 280L
                 scheduleRestart(delayMs = backoff)
-            } else if (!recoverable) {
+            } else {
                 _isListening.value = false
                 _events.tryEmit(SpeechEvent.Error(describeError(error)))
             }
@@ -127,6 +170,7 @@ class AndroidOnDeviceSpeechEngine(
     }
 
     override suspend fun loadModel(modelDirectory: File): Result<Unit> {
+        probeInstalledSpanishOnDeviceLocale()
         _isModelLoaded.value = checkAvailability()
         return if (_isModelLoaded.value) {
             Result.success(Unit)
@@ -141,6 +185,8 @@ class AndroidOnDeviceSpeechEngine(
                 "Reconocimiento de voz offline de Android no disponible."
             }
             shouldKeepListening = true
+            consecutiveAudioErrors = 0
+            fallbackLocaleIndex = 0
             cancelPendingRestart()
             startRecognizerOnMain()
         }
@@ -159,6 +205,43 @@ class AndroidOnDeviceSpeechEngine(
             cancelPendingRestart()
             destroyRecognizerOnMain()
             _isListening.value = false
+        }
+    }
+
+    /**
+     * On Android 13+ (API 33+), inspects which Spanish on-device language packs are already installed
+     * (e.g. es-US or es-ES) so we pick a guaranteed working neural offline model instead of failing on es-CO.
+     */
+    private fun probeInstalledSpanishOnDeviceLocale() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) return
+
+        mainHandler.post {
+            runCatching {
+                val probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                probe.checkRecognitionSupport(
+                    probeIntent,
+                    context.mainExecutor,
+                    object : RecognitionSupportCallback {
+                        override fun onSupportResult(recognitionSupport: RecognitionSupport) {
+                            val installed = recognitionSupport.installedOnDeviceLanguages
+                            val bestInstalled = spanishFallbacks.firstOrNull { candidate ->
+                                installed.any { it.equals(candidate, ignoreCase = true) }
+                            } ?: installed.firstOrNull { it.startsWith("es", ignoreCase = true) }
+
+                            if (bestInstalled != null) {
+                                activeLanguageTag = bestInstalled
+                            }
+                            runCatching { probe.destroy() }
+                        }
+
+                        override fun onError(error: Int) {
+                            runCatching { probe.destroy() }
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -197,24 +280,25 @@ class AndroidOnDeviceSpeechEngine(
         }
     }
 
-    private fun buildRecognizerIntent(): Intent {
+    private fun buildRecognizerIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLanguageTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLanguageTag)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+        }
+
+    private fun defaultSpanishLocaleTag(): String {
         val deviceLocale = Locale.getDefault()
-        val langTag = if (deviceLocale.language.equals("es", ignoreCase = true)) {
+        return if (deviceLocale.language.equals("es", ignoreCase = true)) {
             deviceLocale.toLanguageTag()
         } else {
             "es-CO"
-        }
-
-        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
         }
     }
 
@@ -244,9 +328,9 @@ class AndroidOnDeviceSpeechEngine(
 
     private fun describeError(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Falta el permiso de micrófono."
-        SpeechRecognizer.ERROR_AUDIO -> "Error de audio del micrófono."
+        SpeechRecognizer.ERROR_AUDIO -> "Conflicto de audio del micrófono."
         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Idioma español offline no descargado en el sistema."
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Idioma español offline ($activeLanguageTag) no descargado."
         else -> "Error en el motor de voz de Android ($code)."
     }
 }

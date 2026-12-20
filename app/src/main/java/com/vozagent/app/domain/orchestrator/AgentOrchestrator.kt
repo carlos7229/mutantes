@@ -249,7 +249,9 @@ class AgentOrchestrator(
     internal suspend fun handleSpeechEvent(event: SpeechEvent) {
         val settings = settingsFlow.value
         when (event) {
-            SpeechEvent.Ready -> Unit
+            SpeechEvent.Ready -> {
+                _runtime.update { it.copy(activeSpeechEngineLabel = speechEngine.engineName) }
+            }
 
             is SpeechEvent.PartialResult -> {
                 val text = event.text.trim()
@@ -276,9 +278,7 @@ class AgentOrchestrator(
                         WakeWordMatch.NotMatched -> Unit
 
                         WakeWordMatch.TriggeredOnly -> {
-                            isAwakeForCommand = true
-                            speakWithoutEcho("Te escucho")
-                            enterActiveCommandMode(followUp = false)
+                            activateAfterWakeWord()
                         }
 
                         is WakeWordMatch.TriggeredWithCommand -> {
@@ -327,8 +327,7 @@ class AgentOrchestrator(
                     when (val match = matchPair.second) {
                         WakeWordMatch.NotMatched -> Unit
                         WakeWordMatch.TriggeredOnly -> {
-                            speakWithoutEcho("Te escucho")
-                            enterActiveCommandMode(followUp = false)
+                            activateAfterWakeWord()
                         }
 
                         is WakeWordMatch.TriggeredWithCommand -> {
@@ -820,6 +819,35 @@ class AgentOrchestrator(
             )
         }
         scheduleCommandWindowTimeout(extraSeconds = 6)
+    }
+
+    private suspend fun activateAfterWakeWord() {
+        isAwakeForCommand = true
+        isFollowUpSession = false
+        // Release Vosk mic FIRST while TTS speaks so AudioFlinger cleanly hands off to Android On-Device STT
+        speechEngine.setMutedForTts(true)
+        speechEngine.setListeningProfile(ListeningProfile.ACTIVE_COMMAND)
+        _runtime.update {
+            it.copy(
+                state = AgentState.ListeningCommand("", isFollowUpSession = false),
+                partialTranscript = ""
+            )
+        }
+        try {
+            if (settingsFlow.value.ttsFeedbackEnabled) {
+                ttsGateway.speakAndAwait("Te escucho")
+            }
+        } finally {
+            speechEngine.setMutedForTts(false)
+        }
+        _runtime.update {
+            it.copy(
+                state = AgentState.ListeningCommand("", isFollowUpSession = false),
+                partialTranscript = "",
+                activeSpeechEngineLabel = speechEngine.engineName
+            )
+        }
+        scheduleCommandWindowTimeout()
     }
 
     private suspend fun enterActiveCommandMode(followUp: Boolean) {
