@@ -201,6 +201,15 @@ class VozAgentViewModel(
         }
     }
 
+    fun triggerSpanishOnDevicePackDownload() {
+        val triggered = container.triggerSpanishOnDeviceDownload()
+        transientMessageFlow.value = if (triggered) {
+            "Se solicitó a Android descargar el paquete de voz español On-Device en segundo plano."
+        } else {
+            "Descarga manual: Ajustes de Android → Sistema → Reconocimiento de voz de Google → Sin conexión → Español."
+        }
+    }
+
     fun setTtsFeedbackEnabled(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.setTtsFeedbackEnabled(enabled) }
     }

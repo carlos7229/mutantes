@@ -540,6 +540,7 @@ class AgentOrchestrator(
 
         val snapshot = accessibilityGateway.captureScreenSnapshot()
 
+        // Try primary transcript first, then N-best acoustic alternatives for much higher accuracy
         var matchedUtterance = primaryUtterance
         var plan: AgentActionPlan? = null
         for (candidate in candidates) {
@@ -551,9 +552,14 @@ class AgentOrchestrator(
             }
         }
 
+        // Screen-aware contextual fallback: if the user says a visible chat/button name directly (e.g. "amor", "el amor")
+        if (plan == null && snapshot != null && snapshot.nodes.isNotEmpty()) {
+            plan = buildContextualScreenPlan(primaryUtterance, snapshot)
+        }
+
         if (plan == null) {
             val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
-            val feedback = "No entendí \"$primaryUtterance\". ¿Puedes repetirlo o decir \"listo\"?"
+            val feedback = "No te entendí bien: \"$primaryUtterance\". Repite o di \"listo\"."
             recordExecution(
                 utterance = primaryUtterance,
                 summary = "Comando no reconocido",
@@ -562,12 +568,44 @@ class AgentOrchestrator(
                 feedback = feedback,
                 latencyMs = latency
             )
-            speakWithoutEcho(feedback)
+            speakWithoutEcho("No te entendí bien, repite por favor.")
             finishCommandTurn(keepSessionAlive = triggeredByVoice && settingsFlow.value.continuousConversationEnabled)
             return ActionExecutionResult(false, feedback)
         }
 
         return runPlanWithGuidance(plan, matchedUtterance, triggeredByVoice, startedAt)
+    }
+
+    private fun buildContextualScreenPlan(
+        utterance: String,
+        snapshot: com.vozagent.app.domain.model.UiScreenSnapshot
+    ): AgentActionPlan? {
+        val cleaned = SpanishTextNormalizer.normalize(utterance)
+            .removePrefix("el ")
+            .removePrefix("la ")
+            .removePrefix("los ")
+            .removePrefix("las ")
+            .removePrefix("al ")
+            .trim()
+        if (cleaned.length < 2) return null
+
+        val screenMatches = com.vozagent.app.domain.executor.UiNodeMatcher.findMatches(
+            nodes = snapshot.nodes,
+            rawQuery = cleaned,
+            minimumScore = 0.72,
+            excludeEditable = true,
+            maxResults = 4
+        )
+        if (screenMatches.isNotEmpty()) {
+            return AgentActionPlan(
+                actions = listOf(AgentAction.SearchInApp(query = cleaned, openMatch = true)),
+                source = InterpretationSource.RULE_ENGINE,
+                confidence = 0.82f,
+                summary = "Abrir \"$cleaned\" en pantalla",
+                rawUtterance = utterance
+            )
+        }
+        return null
     }
 
     private suspend fun runPlanWithGuidance(

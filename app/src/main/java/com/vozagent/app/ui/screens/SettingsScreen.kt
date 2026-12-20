@@ -69,6 +69,7 @@ fun SettingsScreen(
     onToggleContinuousConversation: (Boolean) -> Unit,
     onToggleGuidedConfirmation: (Boolean) -> Unit,
     onSelectSpeechEngineMode: (SpeechEngineMode) -> Unit,
+    onTriggerSpanishPackDownload: () -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onToggleLlmFallback: (Boolean) -> Unit,
     onToggleFinancialShield: (Boolean) -> Unit,
@@ -149,6 +150,14 @@ fun SettingsScreen(
                     selected = settings.speechEngineMode == SpeechEngineMode.VOSK_ONLY,
                     onSelect = { onSelectSpeechEngineMode(SpeechEngineMode.VOSK_ONLY) }
                 )
+
+                FilledTonalButton(
+                    onClick = onTriggerSpanishPackDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Instalar paquete de voz español On-Device (Android)")
+                }
             }
         }
 

@@ -122,8 +122,13 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         return expanded
     }
 
+    private val leadingFillers = listOf(
+        "por favor ", "hola ", "oye ", "oiga ", "mira ", "bueno ", "ahora ",
+        "a ver ", "entonces ", "pues ", "eh ", "este "
+    )
+
     private fun interpretSingleClause(rawClause: String): AgentActionPlan? {
-        val raw = rawClause.trim()
+        val raw = stripLeadingFillers(rawClause.trim())
         val norm = SpanishTextNormalizer.normalize(raw)
         if (norm.isBlank()) return null
 
@@ -156,10 +161,10 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         matchAlarm(norm, raw)?.let { return it }
         matchTimer(norm, raw)?.let { return it }
 
-        // 8. Quick "enviar / dale enviar" command (very common at end of chat workflow)
+        // 8. Quick "enviar / dale enviar" command
         matchQuickSend(norm, raw)?.let { return it }
 
-        // 9. In-app chat / contact / item search (e.g. "busca el chat amor", "abre el chat mamá")
+        // 9. In-app chat / contact / item search (including "busca el chat amor en whatsapp" and "al chat amor")
         matchSearchInApp(norm, raw)?.let { return it }
 
         // 10. Type / dictate text into focused input (preserve original capitalization from raw)
@@ -175,6 +180,27 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         matchSearchOrDial(norm, raw)?.let { return it }
 
         return null
+    }
+
+    private fun stripLeadingFillers(raw: String): String {
+        var current = raw.trim().trimStart(',', ';', '.', ' ')
+        var changed = true
+        while (changed) {
+            changed = false
+            val normCurrent = SpanishTextNormalizer.normalize(current)
+            for (filler in leadingFillers) {
+                if (normCurrent.startsWith(filler)) {
+                    val wordsToDrop = filler.trim().split(" ").size
+                    val tokens = current.split(Regex("\\s+"))
+                    if (tokens.size > wordsToDrop) {
+                        current = tokens.drop(wordsToDrop).joinToString(" ").trimStart(',', ';', ' ')
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        return current.trim()
     }
 
     private fun matchAgentControl(norm: String, raw: String): AgentActionPlan? = when (norm) {
@@ -226,6 +252,12 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
             "entra al chat de ",
             "entra al chat ",
             "entra a un chat ",
+            "al chat de ",
+            "al chat ",
+            "el chat de ",
+            "el chat ",
+            "chat de ",
+            "chat ",
             "busca la conversacion de ",
             "busca la conversacion ",
             "busca una conversacion ",
@@ -242,7 +274,32 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         )
         for (prefix in prefixes) {
             if (norm.startsWith(prefix)) {
-                val target = norm.removePrefix(prefix)
+                var remainder = norm.removePrefix(prefix).trim()
+
+                // Handle "busca el chat amor en whatsapp" -> OpenApp("whatsapp") + WaitForUi + SearchInApp("amor")
+                val inAppMatch = Regex("""^(.+?)\s+en\s+(whatsapp|telegram|instagram|messenger|facebook|contactos|gmail|spotify|youtube)$""")
+                    .find(remainder)
+                if (inAppMatch != null) {
+                    val chatTarget = inAppMatch.groupValues[1]
+                        .removeChatDescriptorFillers()
+                        .removeLeadingArticles()
+                    val appName = inAppMatch.groupValues[2].trim()
+                    if (chatTarget.isNotBlank()) {
+                        return AgentActionPlan(
+                            actions = listOf(
+                                AgentAction.OpenApp(appName),
+                                AgentAction.WaitForUi(2000L, "Esperando a que abra $appName"),
+                                AgentAction.SearchInApp(query = chatTarget, openMatch = true)
+                            ),
+                            source = InterpretationSource.RULE_ENGINE,
+                            confidence = 0.98f,
+                            summary = "Abrir \"$appName\" → Buscar y abrir \"$chatTarget\"",
+                            rawUtterance = raw
+                        )
+                    }
+                }
+
+                val target = remainder
                     .removeChatDescriptorFillers()
                     .removeLeadingArticles()
                 if (target.isNotBlank()) {

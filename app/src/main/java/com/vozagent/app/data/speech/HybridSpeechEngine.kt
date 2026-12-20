@@ -117,27 +117,30 @@ class HybridSpeechEngine(
         }
     }
 
-    /**
-     * Releases the active microphone completely while TTS speaks so:
-     * 1. VozAgent never captures its own spoken questions.
-     * 2. If switching from Vosk → Android On-Device right after "Te escucho", AudioRecord is ALREADY
-     *    fully released by the time TTS finishes (zero AudioRecord collision!).
-     */
+    fun triggerSpanishOnDeviceDownload(): Boolean = onDeviceEngine.triggerSpanishModelDownload()
+
     override suspend fun setMutedForTts(muted: Boolean) {
         isMutedForTts = muted
         mutex.withLock {
             if (!sessionActive) return
             if (muted) {
-                if (activeBackend == ActiveBackend.VOSK) {
-                    voskEngine.stopListening()
-                } else if (activeBackend == ActiveBackend.ON_DEVICE) {
+                if (activeBackend == ActiveBackend.ON_DEVICE) {
                     onDeviceEngine.stopListening()
+                    activeBackend = ActiveBackend.NONE
+                } else if (activeBackend == ActiveBackend.VOSK) {
+                    val nextTarget = resolveBackend(desiredProfile)
+                    // Only stop Vosk if we are about to hand off to Android STT (otherwise keep Vosk warm for 0ms latency!)
+                    if (nextTarget != ActiveBackend.VOSK) {
+                        voskEngine.stopListening()
+                        activeBackend = ActiveBackend.NONE
+                    }
                 }
-                activeBackend = ActiveBackend.NONE
             } else {
-                delay(150L)
                 val target = resolveBackend(desiredProfile)
-                switchBackendInternal(target)
+                if (target != activeBackend) {
+                    delay(120L)
+                    switchBackendInternal(target)
+                }
             }
         }
     }

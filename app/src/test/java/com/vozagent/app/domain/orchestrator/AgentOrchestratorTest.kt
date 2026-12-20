@@ -12,6 +12,7 @@ import com.vozagent.app.domain.model.AgentState
 import com.vozagent.app.domain.model.GlobalNavAction
 import com.vozagent.app.domain.model.ScrollDirection
 import com.vozagent.app.domain.model.SpeechEvent
+import com.vozagent.app.domain.model.UiNodeInfo
 import com.vozagent.app.domain.model.UiScreenSnapshot
 import com.vozagent.app.domain.nlu.RuleBasedSpanishInterpreter
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -64,9 +65,11 @@ class AgentOrchestratorTest {
         }
     }
 
-    private class FakeAccessibilityGateway : AccessibilityGateway {
+    private class FakeAccessibilityGateway(
+        private val snapshot: UiScreenSnapshot = UiScreenSnapshot(packageName = "com.test")
+    ) : AccessibilityGateway {
         override val isConnected: StateFlow<Boolean> = MutableStateFlow(true)
-        override fun captureScreenSnapshot(): UiScreenSnapshot = UiScreenSnapshot(packageName = "com.test")
+        override fun captureScreenSnapshot(): UiScreenSnapshot = snapshot
         override fun performGlobalNavigation(action: GlobalNavAction) = ActionExecutionResult(true, "OK")
         override fun clickElementByQuery(query: String, longClick: Boolean) = ActionExecutionResult(true, "OK")
         override fun typeTextInFocusedField(text: String, submit: Boolean) = ActionExecutionResult(true, "OK")
@@ -304,5 +307,47 @@ class AgentOrchestratorTest {
             assertEquals(AgentState.ListeningCommand("", isFollowUpSession = false), orchestrator.runtime.value.state)
             assertEquals(ListeningProfile.ACTIVE_COMMAND, engine.profileHistory.last())
             assertTrue(tts.spoken.contains("Te escucho"))
+        }
+
+    @Test
+    fun `falls back to screen-aware matching when user speaks a visible element name directly`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val engine = FakeSpeechEngine()
+            val executor = RecordingExecutor()
+            val snapshot = UiScreenSnapshot(
+                packageName = "com.whatsapp",
+                nodes = listOf(
+                    UiNodeInfo(id = "n_1", text = "Amor", isClickable = true),
+                    UiNodeInfo(id = "n_2", text = "Trabajo", isClickable = true)
+                )
+            )
+            val orchestrator = AgentOrchestrator(
+                scope = backgroundScope,
+                speechEngine = engine,
+                interpreter = RuleBasedSpanishInterpreter(),
+                executor = executor,
+                accessibilityGateway = FakeAccessibilityGateway(snapshot),
+                ttsGateway = RecordingTts(),
+                settingsFlow = MutableStateFlow(
+                    AgentSettings(
+                        wakeWordEnabled = false,
+                        continuousConversationEnabled = true,
+                        guidedConfirmationEnabled = false,
+                        ttsFeedbackEnabled = false
+                    )
+                )
+            )
+
+            orchestrator.startVoiceSession(File("/tmp/fake-model"))
+            engine.emit(SpeechEvent.FinalResult("el amor"))
+            engine.emit(SpeechEvent.FinalResult("amor"))
+
+            assertEquals(
+                listOf(
+                    AgentAction.SearchInApp("amor", openMatch = true),
+                    AgentAction.SearchInApp("amor", openMatch = true)
+                ),
+                executor.executed
+            )
         }
 }

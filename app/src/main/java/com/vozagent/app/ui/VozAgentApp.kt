@@ -100,6 +100,7 @@ fun VozAgentApp(
                 onToggleContinuousConversation = viewModel::setContinuousConversationEnabled,
                 onToggleGuidedConfirmation = viewModel::setGuidedConfirmationEnabled,
                 onSelectSpeechEngineMode = viewModel::setSpeechEngineMode,
+                onTriggerSpanishPackDownload = viewModel::triggerSpanishOnDevicePackDownload,
                 onToggleTts = viewModel::setTtsFeedbackEnabled,
                 onToggleLlmFallback = viewModel::setLocalLlmFallbackEnabled,
                 onToggleFinancialShield = viewModel::setFinancialShieldEnabled,

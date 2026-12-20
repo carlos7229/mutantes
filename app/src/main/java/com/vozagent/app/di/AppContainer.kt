@@ -43,12 +43,16 @@ class AppContainer(private val appContext: Context) {
     private val androidOnDeviceSpeechEngine: AndroidOnDeviceSpeechEngine =
         AndroidOnDeviceSpeechEngine(appContext)
 
-    val speechEngine: SpeechRecognitionEngine = HybridSpeechEngine(
+    private val hybridSpeechEngine: HybridSpeechEngine = HybridSpeechEngine(
         scope = applicationScope,
         voskEngine = voskSpeechEngine,
         onDeviceEngine = androidOnDeviceSpeechEngine,
         settingsFlow = settingsRepository.settings
     )
+
+    val speechEngine: SpeechRecognitionEngine = hybridSpeechEngine
+
+    fun triggerSpanishOnDeviceDownload(): Boolean = hybridSpeechEngine.triggerSpanishOnDeviceDownload()
 
     val sensitiveAppGuard: SensitiveAppGuard = SensitiveAppGuard()
 

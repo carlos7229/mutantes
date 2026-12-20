@@ -136,4 +136,23 @@ class RuleBasedSpanishInterpreterTest {
             assertEquals("Wrong Send click for: $utterance", AgentAction.ClickElement("enviar", longClick = false), actions[5])
         }
     }
+
+    @Test
+    fun `decomposes busca el chat X en APP and strips leading conversational fillers`() = runTest {
+        val searchInAppPlan = interpreter.interpret("busca el chat amor en whatsapp")
+        assertNotNull(searchInAppPlan)
+        val actions = searchInAppPlan!!.actions
+        assertEquals(3, actions.size)
+        assertEquals(AgentAction.OpenApp("whatsapp"), actions[0])
+        assertEquals(true, actions[1] is AgentAction.WaitForUi)
+        assertEquals(AgentAction.SearchInApp("amor", openMatch = true), actions[2])
+
+        val withFiller = interpreter.interpret("hola abre el chat amor")
+        assertNotNull(withFiller)
+        assertEquals(listOf(AgentAction.SearchInApp("amor", openMatch = true)), withFiller!!.actions)
+
+        val shortChat = interpreter.interpret("al chat amor")
+        assertNotNull(shortChat)
+        assertEquals(listOf(AgentAction.SearchInApp("amor", openMatch = true)), shortChat!!.actions)
+    }
 }
