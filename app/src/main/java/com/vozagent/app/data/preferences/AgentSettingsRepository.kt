@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.vozagent.app.domain.model.AgentSettings
 import kotlinx.coroutines.CoroutineScope
@@ -20,7 +21,7 @@ private val Context.agentSettingsDataStore: DataStore<Preferences> by preference
 )
 
 /**
- * Local-only DataStore repository for VozAgent preferences.
+ * Local-only DataStore repository for VozAgent preferences and Financial/Privacy Shield rules.
  */
 class AgentSettingsRepository(
     private val context: Context,
@@ -32,6 +33,10 @@ class AgentSettingsRepository(
         val TTS_FEEDBACK_ENABLED = booleanPreferencesKey("tts_feedback_enabled")
         val LOCAL_LLM_FALLBACK_ENABLED = booleanPreferencesKey("local_llm_fallback_enabled")
         val COMMAND_WINDOW_SECONDS = intPreferencesKey("command_window_seconds")
+        val FINANCIAL_SHIELD_ENABLED = booleanPreferencesKey("financial_shield_enabled")
+        val STRICT_ALLOWLIST_MODE = booleanPreferencesKey("strict_allowlist_mode")
+        val CUSTOM_BLOCKED_PACKAGES = stringSetPreferencesKey("custom_blocked_packages")
+        val CUSTOM_ALLOWED_PACKAGES = stringSetPreferencesKey("custom_allowed_packages")
     }
 
     val settings: StateFlow<AgentSettings> = context.agentSettingsDataStore.data
@@ -42,7 +47,11 @@ class AgentSettingsRepository(
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
                 ttsFeedbackEnabled = prefs[Keys.TTS_FEEDBACK_ENABLED] ?: true,
                 localLlmFallbackEnabled = prefs[Keys.LOCAL_LLM_FALLBACK_ENABLED] ?: true,
-                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 8).coerceIn(3, 30)
+                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 8).coerceIn(3, 30),
+                financialShieldEnabled = prefs[Keys.FINANCIAL_SHIELD_ENABLED] ?: true,
+                strictAllowlistMode = prefs[Keys.STRICT_ALLOWLIST_MODE] ?: false,
+                customBlockedPackages = prefs[Keys.CUSTOM_BLOCKED_PACKAGES] ?: emptySet(),
+                customAllowedPackages = prefs[Keys.CUSTOM_ALLOWED_PACKAGES] ?: emptySet()
             )
         }
         .stateIn(
@@ -72,6 +81,32 @@ class AgentSettingsRepository(
     suspend fun setActiveCommandWindowSeconds(seconds: Int) {
         context.agentSettingsDataStore.edit {
             it[Keys.COMMAND_WINDOW_SECONDS] = seconds.coerceIn(3, 30)
+        }
+    }
+
+    suspend fun setFinancialShieldEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.FINANCIAL_SHIELD_ENABLED] = enabled }
+    }
+
+    suspend fun setStrictAllowlistMode(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.STRICT_ALLOWLIST_MODE] = enabled }
+    }
+
+    suspend fun toggleCustomBlockedPackage(packageName: String) {
+        val pkg = packageName.trim().lowercase()
+        if (pkg.isBlank()) return
+        context.agentSettingsDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_BLOCKED_PACKAGES] ?: emptySet()
+            prefs[Keys.CUSTOM_BLOCKED_PACKAGES] = if (pkg in current) current - pkg else current + pkg
+        }
+    }
+
+    suspend fun toggleCustomAllowedPackage(packageName: String) {
+        val pkg = packageName.trim().lowercase()
+        if (pkg.isBlank()) return
+        context.agentSettingsDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_ALLOWED_PACKAGES] ?: emptySet()
+            prefs[Keys.CUSTOM_ALLOWED_PACKAGES] = if (pkg in current) current - pkg else current + pkg
         }
     }
 }

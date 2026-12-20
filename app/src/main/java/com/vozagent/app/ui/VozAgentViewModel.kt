@@ -2,6 +2,7 @@ package com.vozagent.app.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -14,16 +15,24 @@ import com.vozagent.app.di.AppContainer
 import com.vozagent.app.domain.model.AgentRuntimeSnapshot
 import com.vozagent.app.domain.model.AgentSettings
 import com.vozagent.app.service.VozListeningService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SystemReadiness(
     val hasMicrophonePermission: Boolean = false,
     val hasNotificationPermission: Boolean = true
+)
+
+data class InstalledAppItem(
+    val packageName: String,
+    val label: String,
+    val isAutoProtectedFinancial: Boolean
 )
 
 data class VozAgentUiState(
@@ -32,6 +41,7 @@ data class VozAgentUiState(
     val modelStatus: ModelStatus = ModelStatus.NotInstalled,
     val hasBundledModel: Boolean = false,
     val readiness: SystemReadiness = SystemReadiness(),
+    val installedApps: List<InstalledAppItem> = emptyList(),
     val transientMessage: String? = null
 )
 
@@ -41,22 +51,32 @@ class VozAgentViewModel(
 ) : ViewModel() {
 
     private val readinessFlow = MutableStateFlow(readSystemReadiness())
+    private val installedAppsFlow = MutableStateFlow<List<InstalledAppItem>>(emptyList())
     private val transientMessageFlow = MutableStateFlow<String?>(null)
     private val hasBundled = container.modelManager.hasBundledSpanishModel()
 
-    val uiState: StateFlow<VozAgentUiState> = combine(
+    private val baseStateFlow = combine(
         container.orchestrator.runtime,
         container.settingsRepository.settings,
         container.modelManager.status,
-        readinessFlow,
-        transientMessageFlow
-    ) { runtime, settings, modelStatus, readiness, message ->
+        readinessFlow
+    ) { runtime, settings, modelStatus, readiness ->
         VozAgentUiState(
             runtime = runtime,
             settings = settings,
             modelStatus = modelStatus,
             hasBundledModel = hasBundled,
-            readiness = readiness,
+            readiness = readiness
+        )
+    }
+
+    val uiState: StateFlow<VozAgentUiState> = combine(
+        baseStateFlow,
+        installedAppsFlow,
+        transientMessageFlow
+    ) { base, apps, message ->
+        base.copy(
+            installedApps = apps,
             transientMessage = message
         )
     }.stateIn(
@@ -73,6 +93,7 @@ class VozAgentViewModel(
         if (container.modelManager.findInstalledModelDir() == null && hasBundled) {
             prepareBundledSpanishModel()
         }
+        loadInstalledApps()
     }
 
     fun refreshSystemStatus() {
@@ -167,6 +188,70 @@ class VozAgentViewModel(
 
     fun setCommandWindowSeconds(seconds: Int) {
         viewModelScope.launch { container.settingsRepository.setActiveCommandWindowSeconds(seconds) }
+    }
+
+    fun setFinancialShieldEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsRepository.setFinancialShieldEnabled(enabled)
+            transientMessageFlow.value = if (enabled) {
+                "Escudo financiero activado."
+            } else {
+                "Escudo financiero desactivado."
+            }
+        }
+    }
+
+    fun setStrictAllowlistMode(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsRepository.setStrictAllowlistMode(enabled)
+            transientMessageFlow.value = if (enabled) {
+                "Modo estricto activado: solo apps autorizadas."
+            } else {
+                "Modo estándar activado: bloquea financieras y apps protegidas."
+            }
+        }
+    }
+
+    fun toggleCustomBlockedPackage(packageName: String) {
+        viewModelScope.launch { container.settingsRepository.toggleCustomBlockedPackage(packageName) }
+    }
+
+    fun toggleCustomAllowedPackage(packageName: String) {
+        viewModelScope.launch { container.settingsRepository.toggleCustomAllowedPackage(packageName) }
+    }
+
+    fun loadInstalledApps() {
+        viewModelScope.launch {
+            val apps = withContext(Dispatchers.IO) {
+                val pm = appContext.packageManager
+                val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(launcherIntent, 0)
+                }
+
+                resolved
+                    .mapNotNull { info ->
+                        val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                        if (pkg == appContext.packageName) return@mapNotNull null
+                        val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: pkg
+                        InstalledAppItem(
+                            packageName = pkg,
+                            label = label,
+                            isAutoProtectedFinancial = container.sensitiveAppGuard
+                                .isSensitiveFinancialOrSecurityPackage(pkg)
+                        )
+                    }
+                    .distinctBy { it.packageName }
+                    .sortedWith(
+                        compareByDescending<InstalledAppItem> { it.isAutoProtectedFinancial }
+                            .thenBy { it.label.lowercase() }
+                    )
+            }
+            installedAppsFlow.value = apps
+        }
     }
 
     fun clearHistory() {

@@ -97,6 +97,11 @@ fun VozAgentApp(
                 onToggleWakeWord = viewModel::setWakeWordEnabled,
                 onToggleTts = viewModel::setTtsFeedbackEnabled,
                 onToggleLlmFallback = viewModel::setLocalLlmFallbackEnabled,
+                onToggleFinancialShield = viewModel::setFinancialShieldEnabled,
+                onToggleStrictAllowlist = viewModel::setStrictAllowlistMode,
+                onToggleCustomBlockedPackage = viewModel::toggleCustomBlockedPackage,
+                onToggleCustomAllowedPackage = viewModel::toggleCustomAllowedPackage,
+                onRefreshInstalledApps = viewModel::loadInstalledApps,
                 onCommandWindowChanged = viewModel::setCommandWindowSeconds,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 modifier = Modifier.padding(innerPadding)

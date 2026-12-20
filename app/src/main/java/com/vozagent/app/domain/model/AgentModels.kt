@@ -179,7 +179,11 @@ data class AgentSettings(
     val wakeWordEnabled: Boolean = true,
     val ttsFeedbackEnabled: Boolean = true,
     val localLlmFallbackEnabled: Boolean = true,
-    val activeCommandWindowSeconds: Int = 8
+    val activeCommandWindowSeconds: Int = 8,
+    val financialShieldEnabled: Boolean = true,
+    val strictAllowlistMode: Boolean = false,
+    val customBlockedPackages: Set<String> = emptySet(),
+    val customAllowedPackages: Set<String> = emptySet()
 ) {
     companion object {
         const val DEFAULT_WAKE_WORD = "oye agente"

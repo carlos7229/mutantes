@@ -40,7 +40,12 @@ class AppContainer(private val appContext: Context) {
 
     val speechEngine: SpeechRecognitionEngine = VoskSpeechEngine()
 
-    val accessibilityGateway: AccessibilityGateway = AccessibilityBridge
+    val sensitiveAppGuard: com.vozagent.app.domain.security.SensitiveAppGuard =
+        com.vozagent.app.domain.security.SensitiveAppGuard()
+
+    val accessibilityGateway: AccessibilityGateway = AccessibilityBridge.apply {
+        configureGuard(sensitiveAppGuard) { settingsRepository.settings.value }
+    }
 
     val ttsGateway: TtsGateway = AndroidTtsGateway(appContext)
 

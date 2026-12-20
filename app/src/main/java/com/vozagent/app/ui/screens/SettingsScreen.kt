@@ -1,5 +1,6 @@
 package com.vozagent.app.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -7,8 +8,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -17,10 +21,13 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -30,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,7 +49,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vozagent.app.data.speech.ModelStatus
 import com.vozagent.app.data.speech.VoskModelManager
+import com.vozagent.app.ui.InstalledAppItem
 import com.vozagent.app.ui.VozAgentUiState
+import com.vozagent.app.ui.theme.EmeraldPulse
 import com.vozagent.app.ui.theme.RoseError
 import kotlin.math.roundToInt
 
@@ -55,12 +65,18 @@ fun SettingsScreen(
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onToggleLlmFallback: (Boolean) -> Unit,
+    onToggleFinancialShield: (Boolean) -> Unit,
+    onToggleStrictAllowlist: (Boolean) -> Unit,
+    onToggleCustomBlockedPackage: (String) -> Unit,
+    onToggleCustomAllowedPackage: (String) -> Unit,
+    onRefreshInstalledApps: () -> Unit,
     onCommandWindowChanged: (Int) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
     var wakeWordInput by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
+    var showAppGuardDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -74,7 +90,82 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineMedium
         )
 
-        // 1. Offline Vosk Spanish Model Card (100% air-gapped — NO INTERNET permission)
+        // 1. Financial & Privacy Shield Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Security,
+                        contentDescription = null,
+                        tint = EmeraldPulse
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Escudo Financiero y Privacidad",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+
+                Text(
+                    text = "Bloquea automáticamente la lectura de pantalla, toques, dictado y capturas en bancos, billeteras (Nequi, Bancolombia, Daviplata, Nu, BBVA, etc.), autenticadores 2FA y campos de contraseña.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                SettingSwitchRow(
+                    title = "Proteger apps financieras automáticamente",
+                    subtitle = "VozAgent nunca inspecciona ni toca bancos o wallets (sí permite decir 'inicio' o 'atrás')",
+                    checked = settings.financialShieldEnabled,
+                    onCheckedChange = onToggleFinancialShield
+                )
+
+                SettingSwitchRow(
+                    title = "Modo estricto (solo apps autorizadas)",
+                    subtitle = "Desactiva VozAgent en todo el teléfono excepto en las apps que elijas",
+                    checked = settings.strictAllowlistMode,
+                    onCheckedChange = onToggleStrictAllowlist
+                )
+
+                val autoDetectedCount = uiState.installedApps.count { it.isAutoProtectedFinancial }
+                val summaryText = if (settings.strictAllowlistMode) {
+                    "Apps autorizadas: ${settings.customAllowedPackages.size}"
+                } else {
+                    "Financieras detectadas: $autoDetectedCount · Bloqueadas manualmente: ${settings.customBlockedPackages.size}"
+                }
+
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        onRefreshInstalledApps()
+                        showAppGuardDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        if (settings.strictAllowlistMode) {
+                            "Elegir apps autorizadas"
+                        } else {
+                            "Gestionar apps protegidas"
+                        }
+                    )
+                }
+            }
+        }
+
+        // 2. Offline Vosk Spanish Model Card (100% air-gapped — NO INTERNET permission)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -101,9 +192,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
 
                     is ModelStatus.Installed -> {
@@ -166,7 +255,7 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Wake Word & Listening Behavior
+        // 3. Wake Word & Listening Behavior
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -219,7 +308,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Feedback & Hybrid LLM Settings
+        // 4. Feedback & Hybrid LLM Settings
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -256,7 +345,7 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Puedes añadir el botón de VozAgent al panel de Ajustes Rápidos de Android para encender o apagar la escucha desde cualquier app sin permisos de superposición.",
+                        text = "Añade el botón de VozAgent al panel de Ajustes Rápidos de Android para encender o pausar la escucha desde cualquier app.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -273,6 +362,120 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showAppGuardDialog) {
+        AppGuardPickerDialog(
+            apps = uiState.installedApps,
+            strictAllowlistMode = settings.strictAllowlistMode,
+            financialShieldEnabled = settings.financialShieldEnabled,
+            selectedPackages = if (settings.strictAllowlistMode) {
+                settings.customAllowedPackages
+            } else {
+                settings.customBlockedPackages
+            },
+            onTogglePackage = if (settings.strictAllowlistMode) {
+                onToggleCustomAllowedPackage
+            } else {
+                onToggleCustomBlockedPackage
+            },
+            onDismiss = { showAppGuardDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun AppGuardPickerDialog(
+    apps: List<InstalledAppItem>,
+    strictAllowlistMode: Boolean,
+    financialShieldEnabled: Boolean,
+    selectedPackages: Set<String>,
+    onTogglePackage: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filtered = remember(apps, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isBlank()) apps
+        else apps.filter {
+            it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (strictAllowlistMode) "Apps autorizadas (Modo estricto)"
+                else "Apps protegidas (Bloqueo de VozAgent)"
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("Buscar aplicación...") },
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(filtered, key = { it.packageName }) { app ->
+                        val autoProtected = !strictAllowlistMode &&
+                            financialShieldEnabled &&
+                            app.isAutoProtectedFinancial
+                        val checked = autoProtected || (app.packageName.lowercase() in selectedPackages)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !autoProtected) {
+                                    onTogglePackage(app.packageName)
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                enabled = !autoProtected,
+                                onCheckedChange = {
+                                    if (!autoProtected) onTogglePackage(app.packageName)
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = app.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = if (autoProtected) {
+                                        "Financiera/Seguridad (protegida automáticamente)"
+                                    } else {
+                                        app.packageName
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (autoProtected) EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Listo")
+            }
+        }
+    )
 }
 
 @Composable

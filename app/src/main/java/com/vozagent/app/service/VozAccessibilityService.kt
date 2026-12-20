@@ -11,10 +11,13 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.vozagent.app.domain.executor.AccessibilityGateway
 import com.vozagent.app.domain.executor.UiNodeMatcher
 import com.vozagent.app.domain.model.ActionExecutionResult
+import com.vozagent.app.domain.model.AgentSettings
 import com.vozagent.app.domain.model.GlobalNavAction
 import com.vozagent.app.domain.model.ScrollDirection
 import com.vozagent.app.domain.model.UiNodeInfo
 import com.vozagent.app.domain.model.UiScreenSnapshot
+import com.vozagent.app.domain.security.GuardDecision
+import com.vozagent.app.domain.security.SensitiveAppGuard
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,14 +25,27 @@ import java.lang.ref.WeakReference
 
 /**
  * Singleton bridge allowing the domain layer ([AccessibilityGateway]) to interact with the
- * active [VozAccessibilityService] without leaking Android Service references.
+ * active [VozAccessibilityService] while enforcing [SensitiveAppGuard] fail-safe rules.
  */
 object AccessibilityBridge : AccessibilityGateway {
 
     private var serviceRef: WeakReference<VozAccessibilityService>? = null
+    private var sensitiveAppGuard: SensitiveAppGuard = SensitiveAppGuard()
+    private var settingsProvider: () -> AgentSettings = { AgentSettings() }
 
     private val _isConnected = MutableStateFlow(false)
     override val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    fun configureGuard(
+        guard: SensitiveAppGuard,
+        settings: () -> AgentSettings
+    ) {
+        sensitiveAppGuard = guard
+        settingsProvider = settings
+    }
+
+    internal fun currentGuard(): SensitiveAppGuard = sensitiveAppGuard
+    internal fun currentSettings(): AgentSettings = settingsProvider()
 
     internal fun attach(service: VozAccessibilityService) {
         serviceRef = WeakReference(service)
@@ -79,10 +95,11 @@ object AccessibilityBridge : AccessibilityGateway {
 
 /**
  * Non-root AccessibilityService providing:
+ * - Fail-safe Financial & Privacy Shield ([SensitiveAppGuard]) blocking inspection/gestures in banks, wallets & 2FA apps
+ * - Universal password-field exclusion (`isPassword == true` is never read or typed into)
  * - Global navigation (Back, Home, Recents, Notifications, Quick Settings, Screenshot, Lock)
- * - Semantic UI tree capture for hybrid NLU / local LLM
  * - Fuzzy tap & long-click on UI elements by spoken text (with gesture fallback)
- * - Dictation into focused editable fields
+ * - Dictation into non-password focused editable fields
  * - Smooth directional swipe gestures
  */
 class VozAccessibilityService : AccessibilityService() {
@@ -107,15 +124,29 @@ class VozAccessibilityService : AccessibilityService() {
 
     fun captureSnapshot(): UiScreenSnapshot? {
         val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString()
+        val decision = AccessibilityBridge.currentGuard()
+            .checkUiInteraction(pkg, AccessibilityBridge.currentSettings())
+        if (decision is GuardDecision.Blocked) {
+            return null
+        }
+
         val collected = collectIndexedNodes(root)
         return UiScreenSnapshot(
-            packageName = root.packageName?.toString(),
+            packageName = pkg,
             nodes = collected.map { it.info },
             capturedAtMillis = System.currentTimeMillis()
         )
     }
 
     fun executeGlobalNavigation(action: GlobalNavAction): ActionExecutionResult {
+        val pkg = rootInActiveWindow?.packageName?.toString()
+        val decision = AccessibilityBridge.currentGuard()
+            .checkGlobalNavigation(action, pkg, AccessibilityBridge.currentSettings())
+        if (decision is GuardDecision.Blocked) {
+            return ActionExecutionResult(false, decision.spokenReason)
+        }
+
         val (globalActionId, label) = when (action) {
             GlobalNavAction.BACK -> GLOBAL_ACTION_BACK to "Atrás"
             GlobalNavAction.HOME -> GLOBAL_ACTION_HOME to "Inicio"
@@ -157,6 +188,8 @@ class VozAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
+        checkActiveWindowBlocked(root)?.let { return it }
+
         val indexed = collectIndexedNodes(root)
         val best = UiNodeMatcher.findBestMatch(indexed.map { it.info }, query)
             ?: return ActionExecutionResult(false, "No encontré \"$query\" en la pantalla.")
@@ -170,7 +203,6 @@ class VozAccessibilityService : AccessibilityService() {
             AccessibilityNodeInfo.ACTION_CLICK
         }
 
-        // 1. Try clicking the node itself or walking up to a clickable parent container
         var current: AccessibilityNodeInfo? = targetEntry.rawNode
         var depth = 0
         while (current != null && depth <= 4) {
@@ -183,7 +215,6 @@ class VozAccessibilityService : AccessibilityService() {
             depth++
         }
 
-        // 2. Fallback: dispatch an exact tap/long-press gesture at the node's screen center
         val bounds = Rect()
         targetEntry.rawNode.getBoundsInScreen(bounds)
         if (!bounds.isEmpty) {
@@ -205,13 +236,30 @@ class VozAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
             ?: return ActionExecutionResult(false, "No puedo acceder al campo de texto actual.")
 
-        val focusedEditable = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?.takeIf { it.isEditable }
+        checkActiveWindowBlocked(root)?.let { return it }
+
+        val rawFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (rawFocused != null && rawFocused.isPassword) {
+            return ActionExecutionResult(
+                false,
+                "Por seguridad, VozAgent no escribe ni lee campos de contraseña."
+            )
+        }
+
+        val focusedEditable = rawFocused
+            ?.takeIf { it.isEditable && !it.isPassword }
             ?: collectIndexedNodes(root)
                 .firstOrNull { it.info.isEditable && it.info.isFocused }?.rawNode
             ?: collectIndexedNodes(root)
                 .firstOrNull { it.info.isEditable }?.rawNode
             ?: return ActionExecutionResult(false, "No hay ningún campo de texto activo en pantalla.")
+
+        if (focusedEditable.isPassword) {
+            return ActionExecutionResult(
+                false,
+                "Por seguridad, VozAgent no escribe ni lee campos de contraseña."
+            )
+        }
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -239,6 +287,10 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun performSwipeScroll(direction: ScrollDirection): ActionExecutionResult {
+        rootInActiveWindow?.let { root ->
+            checkActiveWindowBlocked(root)?.let { return it }
+        }
+
         val metrics = resources.displayMetrics
         val w = metrics.widthPixels.toFloat()
         val h = metrics.heightPixels.toFloat()
@@ -267,6 +319,11 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun describeVisibleScreen(): ActionExecutionResult {
+        val root = rootInActiveWindow
+            ?: return ActionExecutionResult(false, "No pude inspeccionar la pantalla.")
+
+        checkActiveWindowBlocked(root)?.let { return it }
+
         val snapshot = captureSnapshot()
             ?: return ActionExecutionResult(false, "No pude inspeccionar la pantalla.")
 
@@ -281,6 +338,17 @@ class VozAccessibilityService : AccessibilityService() {
 
         val summary = "En pantalla veo: ${visibleLabels.joinToString(", ")}."
         return ActionExecutionResult(true, summary, detail = visibleLabels.joinToString(" | "))
+    }
+
+    private fun checkActiveWindowBlocked(root: AccessibilityNodeInfo): ActionExecutionResult? {
+        val pkg = root.packageName?.toString()
+        val decision = AccessibilityBridge.currentGuard()
+            .checkUiInteraction(pkg, AccessibilityBridge.currentSettings())
+        return if (decision is GuardDecision.Blocked) {
+            ActionExecutionResult(false, decision.spokenReason)
+        } else {
+            null
+        }
     }
 
     private fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
@@ -299,6 +367,9 @@ class VozAccessibilityService : AccessibilityService() {
         while (queue.isNotEmpty() && results.size < MAX_NODES) {
             val (node, depth) = queue.removeFirst()
             if (depth > MAX_DEPTH) continue
+
+            // Never inspect or expose password fields anywhere in Android
+            if (node.isPassword) continue
 
             val text = node.text?.toString()?.trim()
             val desc = node.contentDescription?.toString()?.trim()

@@ -39,6 +39,7 @@ app/src/main/java/com/vozagent/app/
 - **Motor NLU Híbrido**:
   1. **Fast-path determinístico (<5 ms)** en español (`RuleBasedSpanishInterpreter`).
   2. **Respaldo extensible para LLM on-device** (`LocalLlmInterpreter` + `LlmInferenceProvider`), listo para conectar **MediaPipe LLM Inference (Gemma)** o **llama.cpp (Qwen/Llama)**.
+- **Escudo Financiero y Privacidad (`SensitiveAppGuard`)**: bloquea automáticamente la lectura de pantalla, toques, dictado y capturas en bancos y billeteras (Bancolombia, Nequi, Daviplata, Davivienda, Nu, Lulo, BBVA, Mercado Pago, Google Wallet, autenticadores 2FA y gestores de contraseñas), excluye globalmente cualquier campo `isPassword`, permite salir con *"atrás"* o *"inicio"*, e incluye selector de apps protegidas y **Modo Estricto** (solo apps autorizadas).
 - **Control sin root con permisos mínimos**:
   - `VozAccessibilityService`: navegación global (`atrás`, `inicio`, `recientes`, `notificaciones`, `ajustes rápidos`, `captura de pantalla`, `bloquear`), toque / pulsación larga inteligente por texto (`UiNodeMatcher` + respaldo con `dispatchGesture`), dictado en campos enfocados, scroll y lectura de pantalla.
   - `VozQuickSettingsTileService`: acceso rápido nativo desde la barra de Ajustes Rápidos de Android sin usar `SYSTEM_ALERT_WINDOW`.
@@ -61,6 +62,6 @@ VOZAGENT_KEY_PASSWORD=... \
 
 ## APK precompilado
 
-En [`releases/VozAgent-v1.1.0-offline-release.apk`](releases/VozAgent-v1.1.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, con el modelo español Vosk integrado y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
+En [`releases/VozAgent-v1.2.0-offline-release.apk`](releases/VozAgent-v1.2.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, con el modelo español Vosk integrado, Escudo Financiero activo por defecto y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
 
 > **Nota para Android 13–15+:** Al instalar APKs fuera de Play Store que utilizan `AccessibilityService`, Android puede pedir activar **Ajustes → Aplicaciones → VozAgent → menú `⋮` → Permitir ajustes restringidos** (o instalar vía `adb install` para evitar restricciones de sideloading).
