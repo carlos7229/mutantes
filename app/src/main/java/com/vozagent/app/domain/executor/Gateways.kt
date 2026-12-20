@@ -17,6 +17,8 @@ interface AccessibilityGateway {
     fun captureScreenSnapshot(): UiScreenSnapshot?
     fun performGlobalNavigation(action: GlobalNavAction): ActionExecutionResult
     fun clickElementByQuery(query: String, longClick: Boolean = false): ActionExecutionResult
+    fun clickMatchingOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult =
+        clickElementByQuery(query, longClick = false)
     fun typeTextInFocusedField(text: String, submit: Boolean = false): ActionExecutionResult
     suspend fun searchInCurrentApp(query: String, openMatch: Boolean = true): ActionExecutionResult
     fun performScroll(direction: ScrollDirection): ActionExecutionResult
@@ -35,6 +37,9 @@ interface DeviceActionExecutor {
  */
 interface TtsGateway {
     fun speak(message: String)
+    suspend fun speakAndAwait(message: String) {
+        speak(message)
+    }
     fun stop()
     fun shutdown()
 }

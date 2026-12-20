@@ -27,6 +27,7 @@ interface SpeechRecognitionEngine {
     suspend fun loadModel(modelDirectory: File): Result<Unit>
     suspend fun startListening(): Result<Unit>
     suspend fun setListeningProfile(profile: ListeningProfile) = Unit
+    suspend fun setMutedForTts(muted: Boolean) = Unit
     suspend fun stopListening()
     fun release()
 }

@@ -146,6 +146,7 @@ class AgentOrchestratorTest {
                     wakeWord = "oye agente",
                     wakeWordEnabled = true,
                     continuousConversationEnabled = true,
+                    guidedConfirmationEnabled = false,
                     ttsFeedbackEnabled = false
                 )
             )

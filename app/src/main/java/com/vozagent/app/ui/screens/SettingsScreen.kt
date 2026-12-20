@@ -67,6 +67,7 @@ fun SettingsScreen(
     onUpdateWakeWord: (String) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
     onToggleContinuousConversation: (Boolean) -> Unit,
+    onToggleGuidedConfirmation: (Boolean) -> Unit,
     onSelectSpeechEngineMode: (SpeechEngineMode) -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onToggleLlmFallback: (Boolean) -> Unit,
@@ -164,6 +165,13 @@ fun SettingsScreen(
                 Text(
                     text = "Activación y Encadenamiento",
                     style = MaterialTheme.typography.titleMedium
+                )
+
+                SettingSwitchRow(
+                    title = "Conversación guiada (preguntar y confirmar)",
+                    subtitle = "Si hay varios chats pregunta cuál abrir, si no encuentra algo pregunta qué hacer y confirma antes de enviar mensajes",
+                    checked = settings.guidedConfirmationEnabled,
+                    onCheckedChange = onToggleGuidedConfirmation
                 )
 
                 SettingSwitchRow(

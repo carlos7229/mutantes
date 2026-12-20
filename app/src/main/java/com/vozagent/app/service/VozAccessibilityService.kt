@@ -12,7 +12,9 @@ import com.vozagent.app.domain.executor.AccessibilityGateway
 import com.vozagent.app.domain.executor.UiNodeMatcher
 import com.vozagent.app.domain.model.ActionExecutionResult
 import com.vozagent.app.domain.model.AgentSettings
+import com.vozagent.app.domain.model.DisambiguationOption
 import com.vozagent.app.domain.model.GlobalNavAction
+import com.vozagent.app.domain.model.InteractionPrompt
 import com.vozagent.app.domain.model.ScrollDirection
 import com.vozagent.app.domain.model.UiNodeInfo
 import com.vozagent.app.domain.model.UiScreenSnapshot
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 
 /**
  * Singleton bridge allowing the domain layer ([AccessibilityGateway]) to interact with the
@@ -76,6 +79,11 @@ object AccessibilityBridge : AccessibilityGateway {
         return service.clickMatchingNode(query, longClick)
     }
 
+    override fun clickMatchingOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult {
+        val service = serviceRef?.get() ?: return notConnectedResult()
+        return service.clickDistinctOccurrence(query, occurrenceIndex)
+    }
+
     override fun typeTextInFocusedField(text: String, submit: Boolean): ActionExecutionResult {
         val service = serviceRef?.get() ?: return notConnectedResult()
         return service.typeIntoFocusedNode(text, submit)
@@ -106,8 +114,8 @@ object AccessibilityBridge : AccessibilityGateway {
  * Non-root AccessibilityService providing:
  * - Fail-safe Financial & Privacy Shield ([SensitiveAppGuard])
  * - Universal password-field exclusion (`isPassword == true`)
- * - Global navigation, fuzzy tap/long-press, dictation, swipe scroll
- * - Multi-step In-App Search (finds & opens chats/items like WhatsApp chats automatically)
+ * - Guided ambiguity detection (multiple chat rows -> asks user which one to open)
+ * - Guided not-found recovery (returns visible suggestions so user can retry or pick)
  */
 class VozAccessibilityService : AccessibilityService() {
 
@@ -116,9 +124,7 @@ class VozAccessibilityService : AccessibilityService() {
         AccessibilityBridge.attach(this)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand tree inspection keeps CPU & battery overhead near zero
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() = Unit
 
@@ -208,7 +214,14 @@ class VozAccessibilityService : AccessibilityService() {
             rawQuery = query,
             minimumScore = minimumScore,
             excludeEditable = excludeEditable
-        ) ?: return ActionExecutionResult(false, "No encontré \"$query\" en la pantalla.")
+        ) ?: return ActionExecutionResult(
+            success = false,
+            spokenFeedback = "No encontré \"$query\" en la pantalla.",
+            interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                query = query,
+                visibleSuggestions = topVisibleSuggestions(indexed)
+            )
+        )
 
         val targetEntry = indexed.firstOrNull { it.info.id == best.node.id }
             ?: return ActionExecutionResult(false, "El elemento \"$query\" ya no está visible.")
@@ -222,11 +235,42 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Multi-step in-app search (ideal for WhatsApp, Telegram, Contacts, Settings, etc.):
-     * 1. If the target (e.g. chat "Amor") is already visible on screen, tap it immediately.
-     * 2. Otherwise locate and tap the in-app Search button/bar ("Buscar" / "Search" / Meta AI search bar).
-     * 3. Type the query into the focused search input.
-     * 4. Wait briefly for results and tap the best non-editable matching item.
+     * Taps the specific N-th distinct visual row matching [query] chosen by the user during disambiguation.
+     */
+    fun clickDistinctOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult {
+        val root = rootInActiveWindow
+            ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
+
+        checkActiveWindowBlocked(root)?.let { return it }
+
+        val indexed = collectIndexedNodes(root)
+        val distinct = findDistinctRowMatches(indexed, query, minimumScore = 0.60)
+        val chosen = distinct.getOrNull(occurrenceIndex)
+            ?: distinct.firstOrNull()
+            ?: return ActionExecutionResult(
+                success = false,
+                spokenFeedback = "Ya no encuentro \"$query\" en pantalla.",
+                interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                    query = query,
+                    visibleSuggestions = topVisibleSuggestions(indexed)
+                )
+            )
+
+        val clicked = clickNodeOrGesture(chosen.entry.rawNode, longClick = false)
+        return if (clicked) {
+            ActionExecutionResult(true, "Abrí ${chosen.entry.info.displayLabel}.")
+        } else {
+            ActionExecutionResult(false, "No pude abrir ${chosen.entry.info.displayLabel}.")
+        }
+    }
+
+    /**
+     * Guided in-app search (ideal for WhatsApp, Telegram, Contacts, etc.):
+     * - If 1 clear match is visible: opens it directly.
+     * - If 2+ distinct matching rows are visible (e.g. "Amor ❤️" and "Amor trabajo"):
+     *   pauses and returns [InteractionPrompt.DisambiguateOptions] so the agent asks the user!
+     * - If 0 matches visible: opens the app's search bar, types [query], waits for filtered results,
+     *   and applies the exact same 1 / 2+ / 0 guided check.
      */
     suspend fun searchInActiveApp(query: String, openMatch: Boolean): ActionExecutionResult {
         val initialRoot = rootInActiveWindow
@@ -234,31 +278,38 @@ class VozAccessibilityService : AccessibilityService() {
 
         checkActiveWindowBlocked(initialRoot)?.let { return it }
 
-        // Fast-path: target chat/contact is already visible right in the current list
-        val directVisible = clickMatchingNode(
-            query = query,
-            longClick = false,
-            excludeEditable = true,
-            minimumScore = 0.80
-        )
-        if (directVisible.success) {
-            return ActionExecutionResult(true, "Abrí $query.")
+        // Check visible matches first (score >= 0.72 so we catch multiple chats like "Amor" & "Amor casa")
+        val initialIndexed = collectIndexedNodes(initialRoot)
+        val initialMatches = findDistinctRowMatches(initialIndexed, query, minimumScore = 0.72)
+
+        if (initialMatches.size > 1) {
+            return buildDisambiguationResult(query, initialMatches)
+        }
+        if (initialMatches.size == 1 && openMatch) {
+            val match = initialMatches.first()
+            if (clickNodeOrGesture(match.entry.rawNode, longClick = false)) {
+                return ActionExecutionResult(true, "Abrí ${match.entry.info.displayLabel}.")
+            }
         }
 
-        // Step 1: Open in-app search field or tap search icon/bar
-        val hasEditableAlready = collectIndexedNodes(initialRoot).any { it.info.isEditable }
+        // Open in-app search bar if not already focused/editable
+        val hasEditableAlready = initialIndexed.any { it.info.isEditable }
         if (!hasEditableAlready) {
             val tappedSearch = clickMatchingNode("buscar", longClick = false, minimumScore = 0.58)
             if (!tappedSearch.success) {
                 return ActionExecutionResult(
-                    false,
-                    "No encontré \"$query\" ni el botón de búsqueda en esta pantalla."
+                    success = false,
+                    spokenFeedback = "No encontré \"$query\" ni un buscador en esta pantalla.",
+                    interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                        query = query,
+                        visibleSuggestions = topVisibleSuggestions(initialIndexed)
+                    )
                 )
             }
-            delay(500L)
+            delay(520L)
         }
 
-        // Step 2: Type search query into the search field
+        // Type search query
         val typed = typeIntoFocusedNode(query, submit = false)
         if (!typed.success) {
             return ActionExecutionResult(false, "Abrí la búsqueda, pero no pude escribir \"$query\".")
@@ -268,21 +319,33 @@ class VozAccessibilityService : AccessibilityService() {
             return ActionExecutionResult(true, "Buscando $query.")
         }
 
-        // Step 3: Wait for filtered results (up to 1.4s in two quick polls) and tap the non-editable match
+        // Poll up to 3 times for filtered results
         repeat(3) { attempt ->
-            delay(if (attempt == 0) 650L else 450L)
-            val openResult = clickMatchingNode(
-                query = query,
-                longClick = false,
-                excludeEditable = true,
-                minimumScore = 0.62
-            )
-            if (openResult.success) {
-                return ActionExecutionResult(true, "Encontré y abrí $query.")
+            delay(if (attempt == 0) 680L else 480L)
+            val currentRoot = rootInActiveWindow ?: return@repeat
+            val indexed = collectIndexedNodes(currentRoot)
+            val matches = findDistinctRowMatches(indexed, query, minimumScore = 0.62)
+
+            if (matches.size > 1) {
+                return buildDisambiguationResult(query, matches)
+            }
+            if (matches.size == 1) {
+                val single = matches.first()
+                if (clickNodeOrGesture(single.entry.rawNode, longClick = false)) {
+                    return ActionExecutionResult(true, "Encontré y abrí ${single.entry.info.displayLabel}.")
+                }
             }
         }
 
-        return ActionExecutionResult(false, "Busqué \"$query\", pero no encontré un resultado para abrir.")
+        val finalIndexed = rootInActiveWindow?.let { collectIndexedNodes(it) }.orEmpty()
+        return ActionExecutionResult(
+            success = false,
+            spokenFeedback = "No encontré ningún resultado para \"$query\".",
+            interactionPrompt = InteractionPrompt.NotFoundRecovery(
+                query = query,
+                visibleSuggestions = topVisibleSuggestions(finalIndexed)
+            )
+        )
     }
 
     fun typeIntoFocusedNode(text: String, submit: Boolean): ActionExecutionResult {
@@ -313,7 +376,6 @@ class VozAccessibilityService : AccessibilityService() {
             )
         }
 
-        // Ensure focus before setting text so apps like WhatsApp show the Send button immediately
         focusedEditable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         focusedEditable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
 
@@ -391,6 +453,78 @@ class VozAccessibilityService : AccessibilityService() {
         val summary = "En pantalla veo: ${visibleLabels.joinToString(", ")}."
         return ActionExecutionResult(true, summary, detail = visibleLabels.joinToString(" | "))
     }
+
+    /**
+     * Finds distinct visual rows matching [query], filtering out duplicate child/parent nodes
+     * belonging to the same list row (same vertical band) and skipping long message preview snippets.
+     */
+    private fun findDistinctRowMatches(
+        indexed: List<IndexedNode>,
+        query: String,
+        minimumScore: Double
+    ): List<RowMatch> {
+        val candidates = UiNodeMatcher.findMatches(
+            nodes = indexed.map { it.info },
+            rawQuery = query,
+            minimumScore = minimumScore,
+            excludeEditable = true,
+            maxResults = 16
+        )
+
+        val rowMatches = mutableListOf<RowMatch>()
+        val rowBandPx = (48 * resources.displayMetrics.density).toInt().coerceAtLeast(60)
+
+        for (candidate in candidates) {
+            val entry = indexed.firstOrNull { it.info.id == candidate.node.id } ?: continue
+            val label = entry.info.displayLabel.trim()
+            if (label.isBlank() || label.length > 52) continue
+
+            val rect = Rect()
+            entry.rawNode.getBoundsInScreen(rect)
+            if (rect.isEmpty) continue
+
+            // Ignore top search header/chips area when a search EditText is open
+            val sameRowAlreadyAdded = rowMatches.any { existing ->
+                abs(existing.centerY - rect.centerY()) < rowBandPx
+            }
+            if (!sameRowAlreadyAdded) {
+                rowMatches.add(RowMatch(entry = entry, centerY = rect.centerY(), score = candidate.score))
+            }
+            if (rowMatches.size >= 4) break
+        }
+
+        // Order top-to-bottom on screen so "el primero" = top row, "el segundo" = second row
+        return rowMatches.sortedBy { it.centerY }
+    }
+
+    private fun buildDisambiguationResult(
+        query: String,
+        matches: List<RowMatch>
+    ): ActionExecutionResult {
+        val options = matches.mapIndexed { idx, rowMatch ->
+            DisambiguationOption(
+                index = idx,
+                label = rowMatch.entry.info.displayLabel.trim()
+            )
+        }
+        val spokenList = options.joinToString("; ") { "${it.index + 1}, ${it.label}" }
+        val spoken = "Encontré ${options.size} opciones para $query: $spokenList. ¿A cuál quieres entrar?"
+        return ActionExecutionResult(
+            success = false,
+            spokenFeedback = spoken,
+            interactionPrompt = InteractionPrompt.DisambiguateOptions(
+                query = query,
+                options = options
+            )
+        )
+    }
+
+    private fun topVisibleSuggestions(indexed: List<IndexedNode>): List<String> =
+        indexed
+            .filterNot { it.info.isEditable }
+            .mapNotNull { it.info.displayLabel.takeIf { lbl -> lbl.length in 2..36 } }
+            .distinct()
+            .take(5)
 
     private fun clickNodeOrGesture(target: AccessibilityNodeInfo, longClick: Boolean): Boolean {
         val actionType = if (longClick) {
@@ -491,6 +625,12 @@ class VozAccessibilityService : AccessibilityService() {
     private data class IndexedNode(
         val info: UiNodeInfo,
         val rawNode: AccessibilityNodeInfo
+    )
+
+    private data class RowMatch(
+        val entry: IndexedNode,
+        val centerY: Int,
+        val score: Double
     )
 
     private data class SwipeCoords(

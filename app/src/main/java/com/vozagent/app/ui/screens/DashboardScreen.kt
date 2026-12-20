@@ -2,6 +2,8 @@ package com.vozagent.app.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,6 +56,7 @@ import com.vozagent.app.ui.components.VoiceOrb
 import com.vozagent.app.ui.theme.EmeraldPulse
 import com.vozagent.app.ui.theme.RoseError
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     uiState: VozAgentUiState,
@@ -164,6 +167,25 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                }
+
+                if (runtime.state is AgentState.WaitingForUserResponse) {
+                    val dialogState = runtime.state
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        dialogState.quickReplies.forEach { reply ->
+                            FilledTonalButton(
+                                onClick = { onSubmitTextCommand(reply) },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(reply)
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(18.dp))
@@ -398,6 +420,7 @@ private fun statusHeadline(state: AgentState): String = when (state) {
     is AgentState.ListeningCommand ->
         if (state.isFollowUpSession) "Sesión activa · Di el siguiente paso o \"listo\""
         else "Escuchando tu comando..."
+    is AgentState.WaitingForUserResponse -> "VozAgent te pregunta:"
     is AgentState.Processing -> "Interpretando localmente..."
     is AgentState.Executing -> state.actionSummary
     is AgentState.Error -> state.message

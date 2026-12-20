@@ -44,6 +44,9 @@ class AndroidDeviceActionExecutor(
         is AgentAction.SearchInApp ->
             accessibilityGateway.searchInCurrentApp(action.query, action.openMatch)
 
+        is AgentAction.SelectDisambiguatedOption ->
+            accessibilityGateway.clickMatchingOccurrence(action.targetLabel, action.occurrenceIndex)
+
         is AgentAction.WaitForUi -> waitForUiTransition(action.durationMs)
 
         is AgentAction.Scroll ->

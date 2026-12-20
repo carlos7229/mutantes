@@ -35,6 +35,11 @@ app/src/main/java/com/vozagent/app/
 ## Características Principales
 
 - **Motor de Voz Híbrido de Alta Precisión (100% Offline, sin `INTERNET`)**: combina **Vosk** (modelo español embebido + N-best + corrector fonético LATAM) para escucha continua del *wake word* sin pitidos con **Android On-Device Neural STT** (`es-CO` / `es-419` en Android 12+) para dictado y comandos largos de alta fidelidad (seleccionable en Ajustes).
+- **Conversación Guiada Interactiva (`GuidedDialogParser` + `AgentOrchestrator`)**:
+  - **Desambiguación:** si hay 2 o más chats coincidentes (ej. *"Amor ❤️"* y *"Amor trabajo"*), VozAgent se detiene, lee las opciones y espera que elijas (*"el primero"*, *"el segundo"* o el nombre) antes de continuar el resto del flujo.
+  - **Confirmación y edición antes de enviar:** escribe el mensaje en pantalla y te pregunta si deseas enviarlo, cambiar el texto (*"cambia por ..."*) o cancelar.
+  - **Recuperación conversacional:** si no encuentra un chat/elemento, te sugiere opciones visibles y te pregunta si deseas intentar otro nombre, leer la pantalla o cancelar.
+  - **Cero eco propio (`speakAndAwait`):** pausa temporalmente el micrófono mientras VozAgent te hace una pregunta por voz y lo reactiva apenas termina de hablar.
 - **Encadenamiento de Múltiples Peticiones (2 modalidades)**:
   - **En una sola frase:** *"Oye agente, abre WhatsApp, cuando esto pase busca el chat amor, después dicta hola cómo estás y dale enviar"* (con búsqueda inteligente `SearchInApp` y esperas adaptativas por cambio de pantalla).
   - **Conversación continua (sesión activa):** tras activarlo una vez, sigue escuchando el siguiente paso sin repetir la palabra clave hasta decir *"listo"* o *"gracias"*.
@@ -64,6 +69,6 @@ VOZAGENT_KEY_PASSWORD=... \
 
 ## APK precompilado
 
-En [`releases/VozAgent-v1.3.1-offline-release.apk`](releases/VozAgent-v1.3.1-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, motor Híbrido Vosk + Android On-Device, encadenamiento multipaso, Escudo Financiero y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
+En [`releases/VozAgent-v1.4.0-offline-release.apk`](releases/VozAgent-v1.4.0-offline-release.apk) encontrarás el APK Release firmado (`arm64-v8a` + `armeabi-v7a`, conversación guiada interactiva, motor Híbrido Vosk + Android On-Device, Escudo Financiero y sin permisos `INTERNET` ni `SYSTEM_ALERT_WINDOW`).
 
 > **Nota para Android 13–15+:** Al instalar APKs fuera de Play Store que utilizan `AccessibilityService`, Android puede pedir activar **Ajustes → Aplicaciones → VozAgent → menú `⋮` → Permitir ajustes restringidos** (o instalar vía `adb install` para evitar restricciones de sideloading).

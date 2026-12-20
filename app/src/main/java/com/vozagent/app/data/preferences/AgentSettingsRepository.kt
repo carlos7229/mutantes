@@ -33,6 +33,7 @@ class AgentSettingsRepository(
         val WAKE_WORD = stringPreferencesKey("wake_word")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
         val CONTINUOUS_CONVERSATION_ENABLED = booleanPreferencesKey("continuous_conversation_enabled")
+        val GUIDED_CONFIRMATION_ENABLED = booleanPreferencesKey("guided_confirmation_enabled")
         val SPEECH_ENGINE_MODE = stringPreferencesKey("speech_engine_mode")
         val TTS_FEEDBACK_ENABLED = booleanPreferencesKey("tts_feedback_enabled")
         val LOCAL_LLM_FALLBACK_ENABLED = booleanPreferencesKey("local_llm_fallback_enabled")
@@ -54,10 +55,11 @@ class AgentSettingsRepository(
                     ?: AgentSettings.DEFAULT_WAKE_WORD,
                 wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
                 continuousConversationEnabled = prefs[Keys.CONTINUOUS_CONVERSATION_ENABLED] ?: true,
+                guidedConfirmationEnabled = prefs[Keys.GUIDED_CONFIRMATION_ENABLED] ?: true,
                 speechEngineMode = engineMode,
                 ttsFeedbackEnabled = prefs[Keys.TTS_FEEDBACK_ENABLED] ?: true,
                 localLlmFallbackEnabled = prefs[Keys.LOCAL_LLM_FALLBACK_ENABLED] ?: true,
-                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 12).coerceIn(4, 30),
+                activeCommandWindowSeconds = (prefs[Keys.COMMAND_WINDOW_SECONDS] ?: 14).coerceIn(4, 30),
                 financialShieldEnabled = prefs[Keys.FINANCIAL_SHIELD_ENABLED] ?: true,
                 strictAllowlistMode = prefs[Keys.STRICT_ALLOWLIST_MODE] ?: false,
                 customBlockedPackages = prefs[Keys.CUSTOM_BLOCKED_PACKAGES] ?: emptySet(),
@@ -82,6 +84,10 @@ class AgentSettingsRepository(
 
     suspend fun setContinuousConversationEnabled(enabled: Boolean) {
         context.agentSettingsDataStore.edit { it[Keys.CONTINUOUS_CONVERSATION_ENABLED] = enabled }
+    }
+
+    suspend fun setGuidedConfirmationEnabled(enabled: Boolean) {
+        context.agentSettingsDataStore.edit { it[Keys.GUIDED_CONFIRMATION_ENABLED] = enabled }
     }
 
     suspend fun setSpeechEngineMode(mode: SpeechEngineMode) {

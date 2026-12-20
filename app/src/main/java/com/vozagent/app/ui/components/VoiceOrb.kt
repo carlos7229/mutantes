@@ -19,6 +19,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicNone
+import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -47,6 +48,7 @@ fun VoiceOrb(
         is AgentState.LoadingModel -> AmberProcess
         is AgentState.WaitingForWakeWord -> ElectricCyan
         is AgentState.ListeningCommand -> EmeraldPulse
+        is AgentState.WaitingForUserResponse -> Color(0xFFA855F7)
         is AgentState.Processing, is AgentState.Executing -> AmberProcess
         is AgentState.Error -> RoseError
     }
@@ -54,6 +56,7 @@ fun VoiceOrb(
 
     val shouldPulse = state is AgentState.WaitingForWakeWord ||
         state is AgentState.ListeningCommand ||
+        state is AgentState.WaitingForUserResponse ||
         state is AgentState.Processing ||
         state is AgentState.Executing ||
         state is AgentState.LoadingModel
@@ -61,10 +64,10 @@ fun VoiceOrb(
     val infiniteTransition = rememberInfiniteTransition(label = "orb_pulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
-        targetValue = if (state is AgentState.ListeningCommand) 1.28f else 1.14f,
+        targetValue = if (state is AgentState.ListeningCommand || state is AgentState.WaitingForUserResponse) 1.28f else 1.14f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (state is AgentState.ListeningCommand) 650 else 1300,
+                durationMillis = if (state is AgentState.ListeningCommand || state is AgentState.WaitingForUserResponse) 650 else 1300,
                 easing = FastOutSlowInEasing
             ),
             repeatMode = RepeatMode.Reverse
@@ -77,6 +80,7 @@ fun VoiceOrb(
         is AgentState.LoadingModel -> Icons.Rounded.HourglassTop
         is AgentState.WaitingForWakeWord -> Icons.Rounded.Mic
         is AgentState.ListeningCommand -> Icons.Rounded.GraphicEq
+        is AgentState.WaitingForUserResponse -> Icons.Rounded.QuestionAnswer
         is AgentState.Processing, is AgentState.Executing -> Icons.Rounded.Bolt
         is AgentState.Error -> Icons.Rounded.Warning
     }

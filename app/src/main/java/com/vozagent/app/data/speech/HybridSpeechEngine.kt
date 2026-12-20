@@ -64,12 +64,14 @@ class HybridSpeechEngine(
     private var activeBackend: ActiveBackend = ActiveBackend.NONE
     private var desiredProfile: ListeningProfile = ListeningProfile.PASSIVE_WAKE_WORD
     private var sessionActive: Boolean = false
+    @Volatile
+    private var isMutedForTts: Boolean = false
     private var lastModelDir: File? = null
 
     init {
         scope.launch {
             voskEngine.events.collect { event ->
-                if (activeBackend == ActiveBackend.VOSK) {
+                if (activeBackend == ActiveBackend.VOSK && !isMutedForTts) {
                     if (event !is SpeechEvent.Stopped || !sessionActive) {
                         _events.tryEmit(event)
                     }
@@ -78,13 +80,27 @@ class HybridSpeechEngine(
         }
         scope.launch {
             onDeviceEngine.events.collect { event ->
-                if (activeBackend == ActiveBackend.ON_DEVICE) {
-                    // If Android On-Device errors (e.g. offline Spanish pack missing), fail over gracefully to Vosk!
+                if (activeBackend == ActiveBackend.ON_DEVICE && !isMutedForTts) {
                     if (event is SpeechEvent.Error && sessionActive && voskEngine.isModelLoaded.value) {
                         switchBackendLocked(ActiveBackend.VOSK)
                     } else if (event !is SpeechEvent.Stopped || !sessionActive) {
                         _events.tryEmit(event)
                     }
+                }
+            }
+        }
+    }
+
+    override suspend fun setMutedForTts(muted: Boolean) {
+        isMutedForTts = muted
+        mutex.withLock {
+            if (!sessionActive) return
+            if (activeBackend == ActiveBackend.ON_DEVICE) {
+                if (muted) {
+                    onDeviceEngine.stopListening()
+                } else {
+                    delay(120L)
+                    onDeviceEngine.startListening()
                 }
             }
         }

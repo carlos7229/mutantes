@@ -98,6 +98,7 @@ fun VozAgentApp(
                 onUpdateWakeWord = viewModel::updateWakeWord,
                 onToggleWakeWord = viewModel::setWakeWordEnabled,
                 onToggleContinuousConversation = viewModel::setContinuousConversationEnabled,
+                onToggleGuidedConfirmation = viewModel::setGuidedConfirmationEnabled,
                 onSelectSpeechEngineMode = viewModel::setSpeechEngineMode,
                 onToggleTts = viewModel::setTtsFeedbackEnabled,
                 onToggleLlmFallback = viewModel::setLocalLlmFallbackEnabled,

@@ -4,8 +4,8 @@ import com.vozagent.app.domain.model.UiNodeInfo
 import com.vozagent.app.domain.nlu.SpanishTextNormalizer
 
 /**
- * Pure-Kotlin fuzzy matcher that selects the best on-screen [UiNodeInfo] for a spoken target.
- * Supports bilingual UI aliases (Spanish/English), clickable boosts, and optional editable exclusion.
+ * Pure-Kotlin fuzzy matcher that finds one or multiple on-screen [UiNodeInfo] matches for a spoken target.
+ * Supports bilingual UI aliases (Spanish/English), clickable boosts, and editable-node exclusion.
  */
 object UiNodeMatcher {
 
@@ -28,9 +28,27 @@ object UiNodeMatcher {
         rawQuery: String,
         minimumScore: Double = 0.55,
         excludeEditable: Boolean = false
-    ): MatchCandidate? {
+    ): MatchCandidate? = findMatches(
+        nodes = nodes,
+        rawQuery = rawQuery,
+        minimumScore = minimumScore,
+        excludeEditable = excludeEditable,
+        maxResults = 1
+    ).firstOrNull()
+
+    /**
+     * Returns ranked matching candidates so the agent can detect ambiguity
+     * (e.g., two chats containing "amor" like "Amor ❤️" and "Amor trabajo") and ask the user.
+     */
+    fun findMatches(
+        nodes: List<UiNodeInfo>,
+        rawQuery: String,
+        minimumScore: Double = 0.60,
+        excludeEditable: Boolean = false,
+        maxResults: Int = 5
+    ): List<MatchCandidate> {
         val normQuery = SpanishTextNormalizer.normalize(rawQuery)
-        if (normQuery.isBlank()) return null
+        if (normQuery.isBlank()) return emptyList()
 
         val expandedQueries = queryAliases[normQuery] ?: listOf(normQuery)
         val filteredNodes = if (excludeEditable) nodes.filterNot { it.isEditable } else nodes
@@ -43,7 +61,8 @@ object UiNodeMatcher {
                 } ?: 0.0
                 if (bestScore >= minimumScore) MatchCandidate(node, bestScore) else null
             }
-            .maxByOrNull { it.score }
+            .sortedByDescending { it.score }
+            .take(maxResults)
     }
 
     private fun scoreNode(

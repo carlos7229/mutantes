@@ -106,6 +106,7 @@ class VozListeningService : Service() {
                         st.isFollowUpSession -> "Sesión activa · Di el siguiente paso o \"listo\""
                         else -> "Escuchando comando..."
                     }
+                    is AgentState.WaitingForUserResponse -> "Esperando respuesta: ${st.prompt}"
                     is AgentState.Processing -> "Interpretando: ${st.utterance}"
                     is AgentState.Executing -> "Ejecutando: ${st.actionSummary}"
                     is AgentState.Error -> "Error: ${st.message}"

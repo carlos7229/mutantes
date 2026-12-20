@@ -10,31 +10,35 @@ sealed interface WakeWordMatch {
 }
 
 /**
- * Pure Kotlin fuzzy wake-word detector designed to run locally on Vosk partial/final transcripts.
- * Supports multi-word wake phrases (e.g. "oye agente") and inline commands ("oye agente abre camara").
+ * Pure Kotlin fuzzy wake-word detector designed to run locally on Vosk / Android On-Device transcripts.
+ * Preserves original punctuation (commas for chained commands) and capitalization in the extracted command.
  */
 class WakeWordDetector(
     private val similarityThreshold: Double = 0.78
 ) {
     fun detect(utterance: String, wakeWord: String): WakeWordMatch {
-        val normUtterance = SpanishTextNormalizer.normalize(utterance)
+        val rawTokens = utterance.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         val normWake = SpanishTextNormalizer.normalize(wakeWord)
-        if (normUtterance.isBlank() || normWake.isBlank()) return WakeWordMatch.NotMatched
+        if (rawTokens.isEmpty() || normWake.isBlank()) return WakeWordMatch.NotMatched
 
-        val uTokens = normUtterance.split(" ").filter { it.isNotBlank() }
+        val normTokens = rawTokens.map { SpanishTextNormalizer.normalize(it) }
         val wTokens = normWake.split(" ").filter { it.isNotBlank() }
-        if (uTokens.size < wTokens.size) return WakeWordMatch.NotMatched
+        if (normTokens.size < wTokens.size) return WakeWordMatch.NotMatched
 
-        // Sliding window search over tokens to tolerate leading noise ("eh oye agente ...")
-        for (start in 0..(uTokens.size - wTokens.size)) {
-            val window = uTokens.subList(start, start + wTokens.size)
+        for (start in 0..(normTokens.size - wTokens.size)) {
+            val window = normTokens.subList(start, start + wTokens.size)
             val allTokensMatch = window.indices.all { idx ->
                 val sim = SpanishTextNormalizer.similarity(window[idx], wTokens[idx])
                 sim >= similarityThreshold
             }
             if (allTokensMatch) {
-                val remainderTokens = uTokens.drop(start + wTokens.size)
-                val remainder = remainderTokens.joinToString(" ").trim()
+                val remainder = rawTokens
+                    .drop(start + wTokens.size)
+                    .joinToString(" ")
+                    .trim()
+                    .trimStart(',', ';', '.', ':', ' ')
+                    .trim()
+
                 return if (remainder.isEmpty()) {
                     WakeWordMatch.TriggeredOnly
                 } else {

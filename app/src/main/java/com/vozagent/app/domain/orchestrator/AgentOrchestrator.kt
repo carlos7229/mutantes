@@ -12,10 +12,13 @@ import com.vozagent.app.domain.model.AgentRuntimeSnapshot
 import com.vozagent.app.domain.model.AgentSettings
 import com.vozagent.app.domain.model.AgentState
 import com.vozagent.app.domain.model.CommandExecutionRecord
+import com.vozagent.app.domain.model.DisambiguationOption
+import com.vozagent.app.domain.model.InteractionPrompt
 import com.vozagent.app.domain.model.InterpretationSource
 import com.vozagent.app.domain.model.SpeechEvent
 import com.vozagent.app.domain.nlu.CommandInterpreter
 import com.vozagent.app.domain.nlu.SpanishPhoneticCorrector
+import com.vozagent.app.domain.nlu.SpanishTextNormalizer
 import com.vozagent.app.domain.nlu.WakeWordDetector
 import com.vozagent.app.domain.nlu.WakeWordMatch
 import kotlinx.coroutines.CoroutineScope
@@ -31,9 +34,12 @@ import java.io.File
 import java.util.UUID
 
 /**
- * Central state machine coordinating local speech recognition (Vosk / Android On-Device Hybrid),
- * wake-word activation, N-best hypothesis selection, multi-step chained workflows,
- * continuous follow-up conversation sessions, non-root execution, and TTS feedback.
+ * Central state machine coordinating:
+ * - Local speech recognition (Vosk wake-word + Android On-Device neural STT)
+ * - Guided interactive dialog (disambiguation when 2+ chats match, confirmation/editing before sending,
+ *   and conversational recovery when something isn't found)
+ * - Multi-step chained workflows & continuous follow-up conversation sessions
+ * - Echo-free TTS prompting (`setMutedForTts` + `speakAndAwait`)
  */
 class AgentOrchestrator(
     private val scope: CoroutineScope,
@@ -49,6 +55,39 @@ class AgentOrchestrator(
     private val onRequestStopService: () -> Unit = {},
     private val clockMillis: () -> Long = { System.currentTimeMillis() }
 ) {
+    private sealed interface PendingInteraction {
+        val prompt: String
+        val quickReplies: List<String>
+
+        data class ChooseOption(
+            val query: String,
+            val options: List<DisambiguationOption>,
+            val remainingActions: List<AgentAction>,
+            val sourcePlan: AgentActionPlan,
+            override val prompt: String,
+            override val quickReplies: List<String>
+        ) : PendingInteraction
+
+        data class ConfirmBeforeSend(
+            val draftedText: String?,
+            val sendAction: AgentAction,
+            val remainingActions: List<AgentAction>,
+            val sourcePlan: AgentActionPlan,
+            override val prompt: String,
+            override val quickReplies: List<String>
+        ) : PendingInteraction
+
+        data class RecoverNotFound(
+            val failedAction: AgentAction,
+            val failedQuery: String,
+            val suggestions: List<String>,
+            val remainingActions: List<AgentAction>,
+            val sourcePlan: AgentActionPlan,
+            override val prompt: String,
+            override val quickReplies: List<String>
+        ) : PendingInteraction
+    }
+
     private val _runtime = MutableStateFlow(
         AgentRuntimeSnapshot(
             isAccessibilityConnected = accessibilityGateway.isConnected.value,
@@ -63,6 +102,8 @@ class AgentOrchestrator(
     private var speechCollectorJob: Job? = null
     private var commandWindowTimeoutJob: Job? = null
     private var lastExecutedPlan: AgentActionPlan? = null
+    private var lastDraftedMessage: String? = null
+    private var pendingInteraction: PendingInteraction? = null
     private var isAwakeForCommand: Boolean = false
     private var isFollowUpSession: Boolean = false
 
@@ -80,7 +121,7 @@ class AgentOrchestrator(
                         onDeviceSttAvailable = speechEngine.isOnDeviceSystemAvailable
                     )
                 }
-                if (_runtime.value.isServiceRunning) {
+                if (_runtime.value.isServiceRunning && pendingInteraction == null) {
                     val currentState = _runtime.value.state
                     if (currentState is AgentState.WaitingForWakeWord || currentState is AgentState.ListeningCommand) {
                         if (!settings.wakeWordEnabled) {
@@ -99,9 +140,6 @@ class AgentOrchestrator(
         }
     }
 
-    /**
-     * Loads the offline speech model (if not already loaded) and starts continuous microphone capture.
-     */
     suspend fun startVoiceSession(modelDir: File): Result<Unit> {
         val settings = settingsFlow.value
         if (!speechEngine.isModelLoaded.value) {
@@ -120,6 +158,7 @@ class AgentOrchestrator(
         }
 
         ensureSpeechCollector()
+        pendingInteraction = null
         isAwakeForCommand = !settings.wakeWordEnabled
         isFollowUpSession = false
 
@@ -152,21 +191,23 @@ class AgentOrchestrator(
         return Result.success(Unit)
     }
 
-    /**
-     * Manually activates the high-accuracy command window (Push-to-Talk or Notification action)
-     * without waiting for the wake word.
-     */
     fun triggerManualCommandWindow() {
         if (!_runtime.value.isServiceRunning) return
         scope.launch {
-            enterActiveCommandMode(followUp = false)
+            if (pendingInteraction != null) {
+                enterWaitingForUserResponseState(pendingInteraction!!)
+            } else {
+                enterActiveCommandMode(followUp = false)
+            }
         }
     }
 
     suspend fun stopVoiceSession() {
         commandWindowTimeoutJob?.cancel()
+        pendingInteraction = null
         isAwakeForCommand = false
         isFollowUpSession = false
+        speechEngine.setMutedForTts(false)
         speechEngine.stopListening()
         _runtime.update {
             it.copy(
@@ -178,13 +219,16 @@ class AgentOrchestrator(
     }
 
     /**
-     * Directly processes a typed or quick-test Spanish command (including chained workflows)
-     * through the exact same hybrid NLU + non-root executor pipeline used by voice input.
+     * Submits a typed command OR a quick-reply tap from the guided dialog card.
      */
     suspend fun submitTextCommand(rawCommand: String): ActionExecutionResult {
         val cleaned = rawCommand.trim()
         if (cleaned.isBlank()) {
             return ActionExecutionResult(false, "Escribe o dicta un comando.")
+        }
+        val activeDialog = pendingInteraction
+        if (activeDialog != null) {
+            return handlePendingInteractionReply(activeDialog, listOf(cleaned), triggeredByVoice = false)
         }
         return processCommandCandidates(listOf(cleaned), triggeredByVoice = false)
     }
@@ -210,6 +254,21 @@ class AgentOrchestrator(
             is SpeechEvent.PartialResult -> {
                 val text = event.text.trim()
                 if (text.isBlank()) return
+
+                val activeDialog = pendingInteraction
+                if (activeDialog != null) {
+                    _runtime.update {
+                        it.copy(
+                            state = AgentState.WaitingForUserResponse(
+                                prompt = activeDialog.prompt,
+                                quickReplies = activeDialog.quickReplies,
+                                partialText = text
+                            ),
+                            partialTranscript = text
+                        )
+                    }
+                    return
+                }
 
                 if (!isAwakeForCommand && settings.wakeWordEnabled) {
                     val wakeMatch = wakeWordDetector.detect(text, settings.wakeWord)
@@ -239,6 +298,14 @@ class AgentOrchestrator(
                     .distinct()
                 if (allHypotheses.isEmpty()) return
 
+                // Priority 1: If VozAgent is waiting for user's answer in a guided dialog turn
+                val activeDialog = pendingInteraction
+                if (activeDialog != null) {
+                    commandWindowTimeoutJob?.cancel()
+                    handlePendingInteractionReply(activeDialog, allHypotheses, triggeredByVoice = true)
+                    return
+                }
+
                 if (settings.wakeWordEnabled && !isAwakeForCommand) {
                     val matchPair = allHypotheses.firstNotNullOfOrNull { hyp ->
                         val match = wakeWordDetector.detect(hyp, settings.wakeWord)
@@ -248,10 +315,8 @@ class AgentOrchestrator(
                     when (val match = matchPair.second) {
                         WakeWordMatch.NotMatched -> Unit
                         WakeWordMatch.TriggeredOnly -> {
+                            speakWithoutEcho("Te escucho")
                             enterActiveCommandMode(followUp = false)
-                            if (settings.ttsFeedbackEnabled) {
-                                ttsGateway.speak("Te escucho")
-                            }
                         }
 
                         is WakeWordMatch.TriggeredWithCommand -> {
@@ -266,7 +331,6 @@ class AgentOrchestrator(
                         }
                     }
                 } else {
-                    // Already awake (active command or follow-up chaining session)
                     val commandCandidates = allHypotheses.mapNotNull { hyp ->
                         when (val match = wakeWordDetector.detect(hyp, settings.wakeWord)) {
                             is WakeWordMatch.TriggeredWithCommand -> match.commandText
@@ -295,6 +359,7 @@ class AgentOrchestrator(
 
             SpeechEvent.Stopped -> {
                 commandWindowTimeoutJob?.cancel()
+                pendingInteraction = null
                 isAwakeForCommand = false
                 isFollowUpSession = false
                 _runtime.update {
@@ -303,6 +368,146 @@ class AgentOrchestrator(
                         partialTranscript = "",
                         isServiceRunning = false
                     )
+                }
+            }
+        }
+    }
+
+    private suspend fun handlePendingInteractionReply(
+        interaction: PendingInteraction,
+        candidates: List<String>,
+        triggeredByVoice: Boolean
+    ): ActionExecutionResult {
+        val primaryReply = candidates.first()
+        _runtime.update { it.copy(lastUtterance = primaryReply, partialTranscript = "") }
+
+        return when (interaction) {
+            is PendingInteraction.ChooseOption -> {
+                val parsed = candidates
+                    .map { GuidedDialogParser.parseDisambiguationReply(it, interaction.options) }
+                    .firstOrNull { it !is DisambiguationReply.Unrecognized }
+                    ?: DisambiguationReply.Unrecognized
+
+                when (parsed) {
+                    DisambiguationReply.Cancel -> {
+                        pendingInteraction = null
+                        val feedback = "De acuerdo, cancelé la selección. ¿Qué deseas hacer ahora?"
+                        recordAndRespond(primaryReply, "Selección cancelada", true, feedback, triggeredByVoice)
+                    }
+
+                    is DisambiguationReply.Selected -> {
+                        pendingInteraction = null
+                        val selectAction = AgentAction.SelectDisambiguatedOption(
+                            targetLabel = interaction.query,
+                            occurrenceIndex = parsed.option.index
+                        )
+                        val resumedPlan = interaction.sourcePlan.copy(
+                            actions = listOf(selectAction) + interaction.remainingActions,
+                            summary = "Abrir ${parsed.option.label}"
+                        )
+                        runPlanWithGuidance(resumedPlan, primaryReply, triggeredByVoice)
+                    }
+
+                    DisambiguationReply.Unrecognized -> {
+                        val reprompt = "No entendí cuál elegiste. Di el primero, el segundo o cancelar."
+                        speakWithoutEcho(reprompt)
+                        enterWaitingForUserResponseState(interaction)
+                        ActionExecutionResult(false, reprompt)
+                    }
+                }
+            }
+
+            is PendingInteraction.ConfirmBeforeSend -> {
+                val parsed = candidates
+                    .map { GuidedDialogParser.parseConfirmationReply(it) }
+                    .firstOrNull { it !is ConfirmationReply.Unrecognized }
+                    ?: ConfirmationReply.Unrecognized
+
+                when (parsed) {
+                    ConfirmationReply.Confirm -> {
+                        pendingInteraction = null
+                        val confirmedAction = when (val act = interaction.sendAction) {
+                            is AgentAction.ClickElement -> act.copy(confirmed = true)
+                            is AgentAction.TypeText -> act.copy(confirmed = true)
+                            else -> act
+                        }
+                        val resumedPlan = interaction.sourcePlan.copy(
+                            actions = listOf(confirmedAction) + interaction.remainingActions,
+                            summary = "Enviar mensaje confirmado"
+                        )
+                        runPlanWithGuidance(resumedPlan, primaryReply, triggeredByVoice)
+                    }
+
+                    ConfirmationReply.Cancel -> {
+                        pendingInteraction = null
+                        val feedback = "Entendido, no envié el mensaje. ¿Quieres escribir otro texto o hacer algo más?"
+                        recordAndRespond(primaryReply, "Envío cancelado", true, feedback, triggeredByVoice)
+                    }
+
+                    is ConfirmationReply.EditMessage -> {
+                        val typeResult = executor.execute(
+                            AgentAction.TypeText(text = parsed.newText, submit = false, confirmed = true)
+                        )
+                        if (!typeResult.success) {
+                            pendingInteraction = null
+                            return recordAndRespond(primaryReply, "Cambiar mensaje", false, typeResult.spokenFeedback, triggeredByVoice)
+                        }
+                        lastDraftedMessage = parsed.newText
+                        val updatedPrompt = "Cambié el texto a «${parsed.newText}». ¿Quieres que lo envíe ahora o cancelamos?"
+                        val updatedInteraction = interaction.copy(
+                            draftedText = parsed.newText,
+                            prompt = updatedPrompt
+                        )
+                        pendingInteraction = updatedInteraction
+                        speakWithoutEcho(updatedPrompt)
+                        enterWaitingForUserResponseState(updatedInteraction)
+                        ActionExecutionResult(true, updatedPrompt)
+                    }
+
+                    ConfirmationReply.Unrecognized -> {
+                        val reprompt = "¿Quieres que envíe el mensaje? Puedes decir sí, cancelar o cambia por otro texto."
+                        speakWithoutEcho(reprompt)
+                        enterWaitingForUserResponseState(interaction)
+                        ActionExecutionResult(false, reprompt)
+                    }
+                }
+            }
+
+            is PendingInteraction.RecoverNotFound -> {
+                val parsed = GuidedDialogParser.parseNotFoundRecoveryReply(primaryReply)
+                when (parsed) {
+                    NotFoundRecoveryReply.Cancel -> {
+                        pendingInteraction = null
+                        val feedback = "De acuerdo, cancelé la búsqueda. ¿Qué deseas hacer ahora?"
+                        recordAndRespond(primaryReply, "Búsqueda cancelada", true, feedback, triggeredByVoice)
+                    }
+
+                    NotFoundRecoveryReply.ReadScreen -> {
+                        val readResult = accessibilityGateway.readScreenSummary()
+                        val followPrompt = "${readResult.spokenFeedback} ¿Con qué nombre quieres intentar o cancelamos?"
+                        val updated = interaction.copy(prompt = followPrompt)
+                        pendingInteraction = updated
+                        speakWithoutEcho(followPrompt)
+                        enterWaitingForUserResponseState(updated)
+                        ActionExecutionResult(true, followPrompt)
+                    }
+
+                    is NotFoundRecoveryReply.RetryWithQuery -> {
+                        pendingInteraction = null
+                        val retryAction = when (interaction.failedAction) {
+                            is AgentAction.SearchInApp ->
+                                AgentAction.SearchInApp(query = parsed.newQuery, openMatch = true)
+                            is AgentAction.ClickElement ->
+                                AgentAction.ClickElement(query = parsed.newQuery, longClick = interaction.failedAction.longClick)
+                            else ->
+                                AgentAction.SearchInApp(query = parsed.newQuery, openMatch = true)
+                        }
+                        val resumedPlan = interaction.sourcePlan.copy(
+                            actions = listOf(retryAction) + interaction.remainingActions,
+                            summary = "Reintentar con \"${parsed.newQuery}\""
+                        )
+                        runPlanWithGuidance(resumedPlan, primaryReply, triggeredByVoice)
+                    }
                 }
             }
         }
@@ -324,7 +529,6 @@ class AgentOrchestrator(
 
         val snapshot = accessibilityGateway.captureScreenSnapshot()
 
-        // Try primary transcript first, then N-best acoustic alternatives for much higher accuracy
         var matchedUtterance = primaryUtterance
         var plan: AgentActionPlan? = null
         for (candidate in candidates) {
@@ -338,7 +542,7 @@ class AgentOrchestrator(
 
         if (plan == null) {
             val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
-            val feedback = "No entendí \"$primaryUtterance\". Intenta de nuevo o di \"listo\"."
+            val feedback = "No entendí \"$primaryUtterance\". ¿Puedes repetirlo o decir \"listo\"?"
             recordExecution(
                 utterance = primaryUtterance,
                 summary = "Comando no reconocido",
@@ -347,87 +551,122 @@ class AgentOrchestrator(
                 feedback = feedback,
                 latencyMs = latency
             )
-            speakIfEnabled(feedback)
+            speakWithoutEcho(feedback)
             finishCommandTurn(keepSessionAlive = triggeredByVoice && settingsFlow.value.continuousConversationEnabled)
             return ActionExecutionResult(false, feedback)
         }
 
-        val result = executePlan(plan)
-        val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
-
-        val endedSessionExplicitly = plan.actions.any {
-            it is AgentAction.EndConversationSession ||
-                it is AgentAction.PauseListening ||
-                it is AgentAction.StopAgent
-        }
-
-        if (plan.actions.none { it is AgentAction.RepeatLast || it is AgentAction.EndConversationSession }) {
-            lastExecutedPlan = plan
-        }
-
-        recordExecution(
-            utterance = matchedUtterance,
-            summary = plan.summary,
-            source = plan.source,
-            success = result.success,
-            feedback = result.spokenFeedback,
-            latencyMs = latency
-        )
-
-        speakIfEnabled(result.spokenFeedback)
-
-        val shouldKeepFollowUp = triggeredByVoice &&
-            !endedSessionExplicitly &&
-            settingsFlow.value.continuousConversationEnabled &&
-            _runtime.value.isServiceRunning
-
-        finishCommandTurn(keepSessionAlive = shouldKeepFollowUp)
-        return result
+        return runPlanWithGuidance(plan, matchedUtterance, triggeredByVoice, startedAt)
     }
 
-    private suspend fun executePlan(plan: AgentActionPlan): ActionExecutionResult {
+    private suspend fun runPlanWithGuidance(
+        plan: AgentActionPlan,
+        utterance: String,
+        triggeredByVoice: Boolean,
+        startedAt: Long = clockMillis()
+    ): ActionExecutionResult {
         _runtime.update { it.copy(state = AgentState.Executing(plan.summary)) }
 
+        val settings = settingsFlow.value
+        val actions = plan.actions
         var lastResult = ActionExecutionResult(true, "Listo.")
         val spokenSummaries = mutableListOf<String>()
 
-        for (action in plan.actions) {
-            lastResult = when (action) {
-                AgentAction.EndConversationSession -> {
-                    isAwakeForCommand = false
-                    isFollowUpSession = false
-                    ActionExecutionResult(true, "Listo, quedo atento a tu palabra clave.")
+        for (index in actions.indices) {
+            val action = actions[index]
+            val remaining = if (index < actions.lastIndex) actions.subList(index + 1, actions.size) else emptyList()
+
+            // Guided safety gate: confirm before sending a message!
+            if (settings.guidedConfirmationEnabled && needsSendConfirmation(action)) {
+                val drafted = when (action) {
+                    is AgentAction.TypeText -> {
+                        // Type the draft first so the user sees it in the input field before confirming!
+                        val draftRes = executor.execute(action.copy(submit = false, confirmed = true))
+                        if (!draftRes.success) {
+                            lastResult = draftRes
+                            break
+                        }
+                        lastDraftedMessage = action.text
+                        action.text
+                    }
+
+                    else -> lastDraftedMessage
                 }
 
-                AgentAction.PauseListening -> {
-                    isAwakeForCommand = false
-                    isFollowUpSession = false
-                    ActionExecutionResult(true, "Escucha en pausa. Di tu palabra clave para volver.")
+                val sendAction = when (action) {
+                    is AgentAction.TypeText -> AgentAction.ClickElement("enviar", longClick = false, confirmed = false)
+                    else -> action
                 }
 
-                AgentAction.StopAgent -> {
-                    stopVoiceSession()
-                    onRequestStopService()
-                    ActionExecutionResult(true, "VozAgent detenido.")
+                val prompt = if (!drafted.isNullOrBlank()) {
+                    "Escribí «$drafted». ¿Quieres que lo envíe, cambiamos el texto o cancelamos?"
+                } else {
+                    "¿Confirmas que quieres enviar el mensaje?"
                 }
 
-                AgentAction.RepeatLast -> {
-                    val previous = lastExecutedPlan
-                    if (previous == null) {
-                        ActionExecutionResult(false, "Todavía no hay un comando anterior para repetir.")
-                    } else {
-                        executePlan(previous)
+                val interaction = PendingInteraction.ConfirmBeforeSend(
+                    draftedText = drafted,
+                    sendAction = sendAction,
+                    remainingActions = remaining,
+                    sourcePlan = plan,
+                    prompt = prompt,
+                    quickReplies = listOf("Sí, enviar", "Cancelar")
+                )
+                pendingInteraction = interaction
+                val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+                recordExecution(utterance, "Esperando confirmación de envío", plan.source, true, prompt, latency)
+                speakWithoutEcho(prompt)
+                enterWaitingForUserResponseState(interaction)
+                return ActionExecutionResult(true, prompt)
+            }
+
+            lastResult = executeSingleAction(action)
+
+            if (action is AgentAction.TypeText && lastResult.success) {
+                lastDraftedMessage = action.text
+            }
+
+            // Guided branch: did the action ask for Disambiguation or Not-Found Recovery?
+            val promptRequest = lastResult.interactionPrompt
+            if (!lastResult.success && promptRequest != null && settings.guidedConfirmationEnabled) {
+                val interaction = when (promptRequest) {
+                    is InteractionPrompt.DisambiguateOptions -> {
+                        val quick = promptRequest.options.map { "${it.index + 1}. ${it.label}" } + "Cancelar"
+                        PendingInteraction.ChooseOption(
+                            query = promptRequest.query,
+                            options = promptRequest.options,
+                            remainingActions = remaining,
+                            sourcePlan = plan,
+                            prompt = lastResult.spokenFeedback,
+                            quickReplies = quick
+                        )
+                    }
+
+                    is InteractionPrompt.NotFoundRecovery -> {
+                        val sugText = if (promptRequest.visibleSuggestions.isNotEmpty()) {
+                            " Veo en pantalla: ${promptRequest.visibleSuggestions.take(3).joinToString(", ")}."
+                        } else ""
+                        val recoveryPrompt =
+                            "No encontré «${promptRequest.query}».$sugText ¿Con qué otro nombre quieres intentar, quieres que lea la pantalla o cancelamos?"
+                        val quick = promptRequest.visibleSuggestions.take(2) + listOf("Lee la pantalla", "Cancelar")
+                        PendingInteraction.RecoverNotFound(
+                            failedAction = action,
+                            failedQuery = promptRequest.query,
+                            suggestions = promptRequest.visibleSuggestions,
+                            remainingActions = remaining,
+                            sourcePlan = plan,
+                            prompt = recoveryPrompt,
+                            quickReplies = quick
+                        )
                     }
                 }
 
-                AgentAction.ShowHelp -> ActionExecutionResult(
-                    success = true,
-                    spokenFeedback = "Puedes encadenar comandos como: abre WhatsApp, después busca el chat amor, dicta hola y dale enviar. Al terminar di listo."
-                )
-
-                is AgentAction.SpeakResponse -> ActionExecutionResult(true, action.message)
-
-                else -> executor.execute(action)
+                pendingInteraction = interaction
+                val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+                recordExecution(utterance, plan.summary, plan.source, false, interaction.prompt, latency)
+                speakWithoutEcho(interaction.prompt)
+                enterWaitingForUserResponseState(interaction)
+                return ActionExecutionResult(false, interaction.prompt)
             }
 
             if (lastResult.spokenFeedback.isNotBlank()) {
@@ -435,17 +674,140 @@ class AgentOrchestrator(
             }
 
             if (!lastResult.success) break
-            if (plan.actions.size > 1 && action !is AgentAction.WaitForUi) {
+            if (actions.size > 1 && action !is AgentAction.WaitForUi) {
                 delay(220L)
             }
         }
 
-        val combinedFeedback = if (plan.actions.size > 1 && lastResult.success) {
-            spokenSummaries.lastOrNull().orEmpty().ifBlank { "Secuencia completada." }
-        } else {
-            lastResult.spokenFeedback
+        val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+        val endedSessionExplicitly = actions.any {
+            it is AgentAction.EndConversationSession ||
+                it is AgentAction.PauseListening ||
+                it is AgentAction.StopAgent
         }
-        return lastResult.copy(spokenFeedback = combinedFeedback)
+
+        if (actions.none { it is AgentAction.RepeatLast || it is AgentAction.EndConversationSession }) {
+            lastExecutedPlan = plan
+        }
+
+        // Conversational follow-up hint when user opened a chat/app without typing yet
+        val lastAction = actions.lastOrNull()
+        val finalFeedback = when {
+            !lastResult.success -> lastResult.spokenFeedback
+            lastAction is AgentAction.SearchInApp || lastAction is AgentAction.SelectDisambiguatedOption ->
+                "${lastResult.spokenFeedback} ¿Qué mensaje quieres escribir o qué deseas hacer ahora?"
+            lastAction is AgentAction.ClickElement && isSendQuery(lastAction.query) ->
+                "Mensaje enviado. ¿Deseas hacer algo más?"
+            actions.size > 1 ->
+                spokenSummaries.lastOrNull().orEmpty().ifBlank { "Listo. ¿Qué deseas hacer ahora?" }
+            else -> lastResult.spokenFeedback
+        }
+
+        recordExecution(
+            utterance = utterance,
+            summary = plan.summary,
+            source = plan.source,
+            success = lastResult.success,
+            feedback = finalFeedback,
+            latencyMs = latency
+        )
+
+        speakWithoutEcho(finalFeedback)
+
+        val shouldKeepFollowUp = triggeredByVoice &&
+            !endedSessionExplicitly &&
+            settings.continuousConversationEnabled &&
+            _runtime.value.isServiceRunning
+
+        finishCommandTurn(keepSessionAlive = shouldKeepFollowUp)
+        return lastResult.copy(spokenFeedback = finalFeedback)
+    }
+
+    private suspend fun executeSingleAction(action: AgentAction): ActionExecutionResult = when (action) {
+        AgentAction.EndConversationSession -> {
+            pendingInteraction = null
+            isAwakeForCommand = false
+            isFollowUpSession = false
+            ActionExecutionResult(true, "Listo, quedo atento a tu palabra clave.")
+        }
+
+        AgentAction.PauseListening -> {
+            pendingInteraction = null
+            isAwakeForCommand = false
+            isFollowUpSession = false
+            ActionExecutionResult(true, "Escucha en pausa. Di tu palabra clave para volver.")
+        }
+
+        AgentAction.StopAgent -> {
+            stopVoiceSession()
+            onRequestStopService()
+            ActionExecutionResult(true, "VozAgent detenido.")
+        }
+
+        AgentAction.RepeatLast -> {
+            val previous = lastExecutedPlan
+            if (previous == null) {
+                ActionExecutionResult(false, "Todavía no hay un comando anterior para repetir.")
+            } else {
+                var res = ActionExecutionResult(true, "Listo.")
+                for (prevAct in previous.actions) {
+                    res = executeSingleAction(prevAct)
+                    if (!res.success) break
+                }
+                res
+            }
+        }
+
+        AgentAction.ShowHelp -> ActionExecutionResult(
+            success = true,
+            spokenFeedback = "Puedes decir: abre WhatsApp y busca el chat amor. Si hay varios chats te preguntaré cuál abrir, y antes de enviar te pediré confirmación."
+        )
+
+        is AgentAction.SpeakResponse -> ActionExecutionResult(true, action.message)
+
+        else -> executor.execute(action)
+    }
+
+    private fun needsSendConfirmation(action: AgentAction): Boolean = when (action) {
+        is AgentAction.ClickElement -> !action.confirmed && isSendQuery(action.query)
+        is AgentAction.TypeText -> action.submit && !action.confirmed
+        else -> false
+    }
+
+    private fun isSendQuery(query: String): Boolean =
+        SpanishTextNormalizer.normalize(query) in setOf("enviar", "send", "mandar")
+
+    private suspend fun recordAndRespond(
+        utterance: String,
+        summary: String,
+        success: Boolean,
+        feedback: String,
+        triggeredByVoice: Boolean
+    ): ActionExecutionResult {
+        recordExecution(utterance, summary, InterpretationSource.RULE_ENGINE, success, feedback, 5L)
+        speakWithoutEcho(feedback)
+        finishCommandTurn(keepSessionAlive = triggeredByVoice && settingsFlow.value.continuousConversationEnabled)
+        return ActionExecutionResult(success, feedback)
+    }
+
+    private suspend fun enterWaitingForUserResponseState(interaction: PendingInteraction) {
+        isAwakeForCommand = true
+        isFollowUpSession = true
+        if (_runtime.value.isServiceRunning) {
+            speechEngine.setListeningProfile(ListeningProfile.ACTIVE_COMMAND)
+        }
+        _runtime.update {
+            it.copy(
+                state = AgentState.WaitingForUserResponse(
+                    prompt = interaction.prompt,
+                    quickReplies = interaction.quickReplies,
+                    partialText = ""
+                ),
+                lastFeedback = interaction.prompt,
+                partialTranscript = ""
+            )
+        }
+        scheduleCommandWindowTimeout(extraSeconds = 6)
     }
 
     private suspend fun enterActiveCommandMode(followUp: Boolean) {
@@ -473,6 +835,7 @@ class AgentOrchestrator(
         if (keepSessionAlive || !settings.wakeWordEnabled) {
             enterActiveCommandMode(followUp = settings.wakeWordEnabled)
         } else {
+            pendingInteraction = null
             isAwakeForCommand = false
             isFollowUpSession = false
             commandWindowTimeoutJob?.cancel()
@@ -489,20 +852,29 @@ class AgentOrchestrator(
         }
     }
 
-    private fun scheduleCommandWindowTimeout() {
+    private fun scheduleCommandWindowTimeout(extraSeconds: Int = 0) {
         commandWindowTimeoutJob?.cancel()
-        if (!settingsFlow.value.wakeWordEnabled) return
-        val windowSec = settingsFlow.value.activeCommandWindowSeconds.coerceIn(4, 30)
+        if (!settingsFlow.value.wakeWordEnabled && pendingInteraction == null) return
+        val windowSec = (settingsFlow.value.activeCommandWindowSeconds + extraSeconds).coerceIn(6, 35)
         commandWindowTimeoutJob = scope.launch {
             delay(windowSec * 1000L)
-            if (isAwakeForCommand && settingsFlow.value.wakeWordEnabled) {
+            if (isAwakeForCommand || pendingInteraction != null) {
+                pendingInteraction = null
                 finishCommandTurn(keepSessionAlive = false)
             }
         }
     }
 
-    private fun speakIfEnabled(message: String) {
-        if (settingsFlow.value.ttsFeedbackEnabled && message.isNotBlank()) {
+    private suspend fun speakWithoutEcho(message: String) {
+        if (!settingsFlow.value.ttsFeedbackEnabled || message.isBlank()) return
+        if (_runtime.value.isServiceRunning) {
+            speechEngine.setMutedForTts(true)
+            try {
+                ttsGateway.speakAndAwait(message)
+            } finally {
+                speechEngine.setMutedForTts(false)
+            }
+        } else {
             ttsGateway.speak(message)
         }
     }

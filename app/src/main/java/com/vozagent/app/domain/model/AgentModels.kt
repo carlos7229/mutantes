@@ -13,6 +13,11 @@ sealed interface AgentState {
         val partialText: String = "",
         val isFollowUpSession: Boolean = false
     ) : AgentState
+    data class WaitingForUserResponse(
+        val prompt: String,
+        val quickReplies: List<String> = emptyList(),
+        val partialText: String = ""
+    ) : AgentState
     data class Processing(val utterance: String) : AgentState
     data class Executing(val actionSummary: String) : AgentState
     data class Error(val message: String) : AgentState
@@ -84,13 +89,24 @@ sealed interface AgentAction {
     data class GlobalNavigation(val action: GlobalNavAction) : AgentAction
 
     @Serializable
-    data class ClickElement(val query: String, val longClick: Boolean = false) : AgentAction
+    data class ClickElement(
+        val query: String,
+        val longClick: Boolean = false,
+        val confirmed: Boolean = false
+    ) : AgentAction
 
     @Serializable
-    data class TypeText(val text: String, val submit: Boolean = false) : AgentAction
+    data class TypeText(
+        val text: String,
+        val submit: Boolean = false,
+        val confirmed: Boolean = false
+    ) : AgentAction
 
     @Serializable
     data class SearchInApp(val query: String, val openMatch: Boolean = true) : AgentAction
+
+    @Serializable
+    data class SelectDisambiguatedOption(val targetLabel: String, val occurrenceIndex: Int = 0) : AgentAction
 
     @Serializable
     data class WaitForUi(val durationMs: Long = 1500L, val reason: String = "Esperando pantalla") : AgentAction
@@ -153,6 +169,34 @@ data class AgentActionPlan(
 )
 
 /**
+ * Candidate on-screen option presented to the user during guided disambiguation.
+ */
+data class DisambiguationOption(
+    val index: Int,
+    val label: String,
+    val subtitle: String = ""
+) {
+    val spokenLabel: String
+        get() = if (subtitle.isNotBlank()) "$label ($subtitle)" else label
+}
+
+/**
+ * Interactive prompt returned by an executor when user confirmation, disambiguation,
+ * or recovery input is needed before continuing a workflow.
+ */
+sealed interface InteractionPrompt {
+    data class DisambiguateOptions(
+        val query: String,
+        val options: List<DisambiguationOption>
+    ) : InteractionPrompt
+
+    data class NotFoundRecovery(
+        val query: String,
+        val visibleSuggestions: List<String> = emptyList()
+    ) : InteractionPrompt
+}
+
+/**
  * Lightweight, privacy-preserving representation of an on-screen UI element
  * extracted via Android's AccessibilityService (no root required).
  */
@@ -184,7 +228,8 @@ data class UiScreenSnapshot(
 data class ActionExecutionResult(
     val success: Boolean,
     val spokenFeedback: String,
-    val detail: String = ""
+    val detail: String = "",
+    val interactionPrompt: InteractionPrompt? = null
 )
 
 @Serializable
@@ -203,10 +248,11 @@ data class AgentSettings(
     val wakeWord: String = DEFAULT_WAKE_WORD,
     val wakeWordEnabled: Boolean = true,
     val continuousConversationEnabled: Boolean = true,
+    val guidedConfirmationEnabled: Boolean = true,
     val speechEngineMode: SpeechEngineMode = SpeechEngineMode.HYBRID_ON_DEVICE,
     val ttsFeedbackEnabled: Boolean = true,
     val localLlmFallbackEnabled: Boolean = true,
-    val activeCommandWindowSeconds: Int = 12,
+    val activeCommandWindowSeconds: Int = 14,
     val financialShieldEnabled: Boolean = true,
     val strictAllowlistMode: Boolean = false,
     val customBlockedPackages: Set<String> = emptySet(),

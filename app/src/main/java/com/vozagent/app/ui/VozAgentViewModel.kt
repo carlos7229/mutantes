@@ -183,6 +183,10 @@ class VozAgentViewModel(
         viewModelScope.launch { container.settingsRepository.setContinuousConversationEnabled(enabled) }
     }
 
+    fun setGuidedConfirmationEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setGuidedConfirmationEnabled(enabled) }
+    }
+
     fun setSpeechEngineMode(mode: com.vozagent.app.domain.model.SpeechEngineMode) {
         viewModelScope.launch {
             container.settingsRepository.setSpeechEngineMode(mode)
