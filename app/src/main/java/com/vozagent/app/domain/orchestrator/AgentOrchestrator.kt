@@ -86,6 +86,14 @@ class AgentOrchestrator(
             override val prompt: String,
             override val quickReplies: List<String>
         ) : PendingInteraction
+
+        data class ClarifyIntent(
+            val originalUtterance: String,
+            val proposedActions: List<AgentAction>?,
+            val proposedSummary: String?,
+            override val prompt: String,
+            override val quickReplies: List<String>
+        ) : PendingInteraction
     }
 
     private val _runtime = MutableStateFlow(
@@ -521,6 +529,51 @@ class AgentOrchestrator(
                     }
                 }
             }
+
+            is PendingInteraction.ClarifyIntent -> {
+                val parsed = GuidedDialogParser.parseClarificationReply(primaryReply)
+                when (parsed) {
+                    ClarificationReply.Cancel -> {
+                        pendingInteraction = null
+                        val feedback = "De acuerdo, no hice ningún cambio. ¿Qué deseas hacer ahora?"
+                        recordAndRespond(primaryReply, "Acción cancelada", true, feedback, triggeredByVoice)
+                    }
+
+                    ClarificationReply.ReadScreen -> {
+                        val readResult = accessibilityGateway.readScreenSummary()
+                        val followPrompt = "${readResult.spokenFeedback} ¿Qué quieres que haga ahora?"
+                        val updated = interaction.copy(prompt = followPrompt)
+                        pendingInteraction = updated
+                        speakWithoutEcho(followPrompt)
+                        enterWaitingForUserResponseState(updated)
+                        ActionExecutionResult(true, followPrompt)
+                    }
+
+                    ClarificationReply.AcceptProposal -> {
+                        pendingInteraction = null
+                        val proposed = interaction.proposedActions
+                        if (!proposed.isNullOrEmpty()) {
+                            val plan = AgentActionPlan(
+                                actions = proposed,
+                                source = InterpretationSource.RULE_ENGINE,
+                                confidence = 0.92f,
+                                summary = interaction.proposedSummary ?: "Ejecutar acción sugerida",
+                                rawUtterance = interaction.originalUtterance
+                            )
+                            runPlanWithGuidance(plan, primaryReply, triggeredByVoice)
+                        } else {
+                            val readResult = accessibilityGateway.readScreenSummary()
+                            val feedback = "${readResult.spokenFeedback} Dime qué deseas hacer."
+                            recordAndRespond(primaryReply, "Leer pantalla", true, feedback, triggeredByVoice)
+                        }
+                    }
+
+                    is ClarificationReply.NewCommand -> {
+                        pendingInteraction = null
+                        processCommandCandidates(candidates, triggeredByVoice)
+                    }
+                }
+            }
         }
     }
 
@@ -530,6 +583,11 @@ class AgentOrchestrator(
     ): ActionExecutionResult {
         val primaryUtterance = candidates.first()
         val startedAt = clockMillis()
+
+        // Capture foreground screen snapshot BEFORE updating UI transcript so VozAgent never reads its own new card
+        val snapshot = accessibilityGateway.captureScreenSnapshot()
+        val screenContext = ScreenContextAnalyzer.analyze(snapshot)
+
         _runtime.update {
             it.copy(
                 state = AgentState.Processing(primaryUtterance),
@@ -537,8 +595,6 @@ class AgentOrchestrator(
                 partialTranscript = ""
             )
         }
-
-        val snapshot = accessibilityGateway.captureScreenSnapshot()
 
         // Try primary transcript first, then N-best acoustic alternatives for much higher accuracy
         var matchedUtterance = primaryUtterance
@@ -552,13 +608,36 @@ class AgentOrchestrator(
             }
         }
 
-        // Screen-aware contextual fallback: if the user says a visible chat/button name directly (e.g. "amor", "el amor")
+        // Screen-aware contextual fallback: ONLY for short direct labels on external apps (NEVER inside VozAgent itself)
         if (plan == null && snapshot != null && snapshot.nodes.isNotEmpty()) {
-            plan = buildContextualScreenPlan(primaryUtterance, snapshot)
+            plan = buildContextualScreenPlan(primaryUtterance, snapshot, screenContext)
         }
 
         if (plan == null) {
             val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+            if (settingsFlow.value.guidedConfirmationEnabled) {
+                val clarification = ScreenContextAnalyzer.buildCriticalClarification(primaryUtterance, screenContext)
+                val interaction = PendingInteraction.ClarifyIntent(
+                    originalUtterance = primaryUtterance,
+                    proposedActions = clarification.proposedActions,
+                    proposedSummary = clarification.proposedSummary,
+                    prompt = clarification.prompt,
+                    quickReplies = clarification.quickReplies
+                )
+                pendingInteraction = interaction
+                recordExecution(
+                    utterance = primaryUtterance,
+                    summary = "Aclaración contextual (${screenContext.appDisplayName})",
+                    source = InterpretationSource.RULE_ENGINE,
+                    success = false,
+                    feedback = clarification.prompt,
+                    latencyMs = latency
+                )
+                speakWithoutEcho(clarification.prompt)
+                enterWaitingForUserResponseState(interaction)
+                return ActionExecutionResult(false, clarification.prompt)
+            }
+
             val feedback = "No te entendí bien: \"$primaryUtterance\". Repite o di \"listo\"."
             recordExecution(
                 utterance = primaryUtterance,
@@ -573,13 +652,17 @@ class AgentOrchestrator(
             return ActionExecutionResult(false, feedback)
         }
 
-        return runPlanWithGuidance(plan, matchedUtterance, triggeredByVoice, startedAt)
+        return runPlanWithGuidance(plan, matchedUtterance, triggeredByVoice, startedAt, snapshot, screenContext)
     }
 
     private fun buildContextualScreenPlan(
         utterance: String,
-        snapshot: com.vozagent.app.domain.model.UiScreenSnapshot
+        snapshot: com.vozagent.app.domain.model.UiScreenSnapshot,
+        screenContext: ScreenContext
     ): AgentActionPlan? {
+        // Never self-click cards or transcripts inside VozAgent's own UI
+        if (screenContext.isVozAgent) return null
+
         val cleaned = SpanishTextNormalizer.normalize(utterance)
             .removePrefix("el ")
             .removePrefix("la ")
@@ -589,19 +672,38 @@ class AgentOrchestrator(
             .trim()
         if (cleaned.length < 2) return null
 
+        val tokens = cleaned.split(" ").filter { it.isNotBlank() }
+        if (tokens.size > 3) return null
+
+        // Ignore conversational sentences, negations, or verbs that are NOT bare UI labels
+        val nonLabelTokens = setOf(
+            "no", "entonces", "porque", "abre", "abriste", "abrir", "busca", "buscar",
+            "envia", "enviale", "manda", "mandale", "mensaje", "quiero", "queria", "puedes"
+        )
+        if (tokens.any { it in nonLabelTokens }) return null
+
         val screenMatches = com.vozagent.app.domain.executor.UiNodeMatcher.findMatches(
             nodes = snapshot.nodes,
             rawQuery = cleaned,
-            minimumScore = 0.72,
+            minimumScore = 0.78,
             excludeEditable = true,
             maxResults = 4
         )
         if (screenMatches.isNotEmpty()) {
+            val action = if (screenContext.category == ScreenAppCategory.MESSAGING) {
+                AgentAction.SearchInApp(query = cleaned, openMatch = true)
+            } else {
+                AgentAction.ClickElement(query = cleaned, longClick = false)
+            }
             return AgentActionPlan(
-                actions = listOf(AgentAction.SearchInApp(query = cleaned, openMatch = true)),
+                actions = listOf(action),
                 source = InterpretationSource.RULE_ENGINE,
                 confidence = 0.82f,
-                summary = "Abrir \"$cleaned\" en pantalla",
+                summary = if (action is AgentAction.SearchInApp) {
+                    "Abrir \"$cleaned\" en ${screenContext.appDisplayName}"
+                } else {
+                    "Tocar \"$cleaned\" en ${screenContext.appDisplayName}"
+                },
                 rawUtterance = utterance
             )
         }
@@ -612,7 +714,9 @@ class AgentOrchestrator(
         plan: AgentActionPlan,
         utterance: String,
         triggeredByVoice: Boolean,
-        startedAt: Long = clockMillis()
+        startedAt: Long = clockMillis(),
+        initialSnapshot: com.vozagent.app.domain.model.UiScreenSnapshot? = null,
+        initialContext: ScreenContext? = null
     ): ActionExecutionResult {
         _runtime.update { it.copy(state = AgentState.Executing(plan.summary)) }
 
@@ -624,6 +728,36 @@ class AgentOrchestrator(
         for (index in actions.indices) {
             val action = actions[index]
             val remaining = if (index < actions.lastIndex) actions.subList(index + 1, actions.size) else emptyList()
+
+            // Critical pre-execution guard: verify messaging/typing actions actually make sense on the visible screen
+            val isUnconfirmedDirectAction = index == 0 && when (action) {
+                is AgentAction.ClickElement -> !action.confirmed
+                is AgentAction.TypeText -> !action.confirmed
+                else -> false
+            }
+            if (settings.guidedConfirmationEnabled && isUnconfirmedDirectAction) {
+                val snap = initialSnapshot ?: accessibilityGateway.captureScreenSnapshot()
+                val ctx = initialContext ?: ScreenContextAnalyzer.analyze(snap)
+                val hasReliableUi = (snap != null && snap.nodes.isNotEmpty()) || ctx.isVozAgent
+                if (hasReliableUi) {
+                    val mismatch = ScreenContextAnalyzer.checkActionMismatchWithScreen(action, ctx)
+                    if (mismatch != null) {
+                        val interaction = PendingInteraction.ClarifyIntent(
+                            originalUtterance = utterance,
+                            proposedActions = mismatch.proposedActions,
+                            proposedSummary = mismatch.proposedSummary,
+                            prompt = mismatch.prompt,
+                            quickReplies = mismatch.quickReplies
+                        )
+                        pendingInteraction = interaction
+                        val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
+                        recordExecution(utterance, "Verificación de pantalla (${ctx.appDisplayName})", plan.source, false, mismatch.prompt, latency)
+                        speakWithoutEcho(mismatch.prompt)
+                        enterWaitingForUserResponseState(interaction)
+                        return ActionExecutionResult(false, mismatch.prompt)
+                    }
+                }
+            }
 
             // Guided safety gate: confirm before sending a message!
             if (settings.guidedConfirmationEnabled && needsSendConfirmation(action)) {
@@ -739,17 +873,24 @@ class AgentOrchestrator(
             lastExecutedPlan = plan
         }
 
-        // Conversational follow-up hint when user opened a chat/app without typing yet
+        // Screen-aware follow-up question tailored to the ACTUAL app and controls visible now
         val lastAction = actions.lastOrNull()
+        val postContext = ScreenContextAnalyzer.analyze(accessibilityGateway.captureScreenSnapshot())
+        val baseFeedback = if (actions.size > 1) {
+            spokenSummaries.lastOrNull().orEmpty().ifBlank { lastResult.spokenFeedback }
+        } else {
+            lastResult.spokenFeedback
+        }
         val finalFeedback = when {
             !lastResult.success -> lastResult.spokenFeedback
-            lastAction is AgentAction.SearchInApp || lastAction is AgentAction.SelectDisambiguatedOption ->
-                "${lastResult.spokenFeedback} ¿Qué mensaje quieres escribir o qué deseas hacer ahora?"
-            lastAction is AgentAction.ClickElement && isSendQuery(lastAction.query) ->
-                "Mensaje enviado. ¿Deseas hacer algo más?"
-            actions.size > 1 ->
-                spokenSummaries.lastOrNull().orEmpty().ifBlank { "Listo. ¿Qué deseas hacer ahora?" }
-            else -> lastResult.spokenFeedback
+            endedSessionExplicitly -> lastResult.spokenFeedback
+            settings.guidedConfirmationEnabled -> ScreenContextAnalyzer.buildPostActionFollowUp(
+                lastAction = lastAction,
+                baseFeedback = baseFeedback,
+                postContext = postContext,
+                wasMultiStep = actions.size > 1
+            )
+            else -> baseFeedback
         }
 
         recordExecution(

@@ -155,4 +155,22 @@ class RuleBasedSpanishInterpreterTest {
         assertNotNull(shortChat)
         assertEquals(listOf(AgentAction.SearchInApp("amor", openMatch = true)), shortChat!!.actions)
     }
+
+    @Test
+    fun `interprets natural Google search, YouTube search, and direct Spanish messaging`() = runTest {
+        val google = interpreter.interpret("entonces google y busca noticias de mañana")
+        assertNotNull(google)
+        assertEquals(listOf(AgentAction.WebSearch("noticias de mañana")), google!!.actions)
+
+        val youtube = interpreter.interpret("youtube y busca salsa romantica")
+        assertNotNull(youtube)
+        assertEquals(AgentAction.OpenApp("youtube"), youtube!!.actions[0])
+        assertEquals(AgentAction.SearchInApp("salsa romantica", openMatch = true), youtube.actions[2])
+
+        val msg = interpreter.interpret("envíale un mensaje a amor diciendo ya voy llegando")
+        assertNotNull(msg)
+        assertEquals(AgentAction.OpenApp("whatsapp"), msg!!.actions[0])
+        assertEquals(AgentAction.SearchInApp("amor", openMatch = true), msg.actions[2])
+        assertEquals(AgentAction.TypeText("ya voy llegando", submit = true), msg.actions[4])
+    }
 }

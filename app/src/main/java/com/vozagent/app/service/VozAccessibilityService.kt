@@ -104,6 +104,19 @@ object AccessibilityBridge : AccessibilityGateway {
         return service.describeVisibleScreen()
     }
 
+    /**
+     * Launches an Activity intent using the active [VozAccessibilityService] context when connected,
+     * which qualifies for Android's AccessibilityService background-activity-launch exemption.
+     */
+    fun launchActivityViaAccessibility(intent: android.content.Intent): Boolean {
+        val service = serviceRef?.get() ?: return false
+        return runCatching {
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            service.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun notConnectedResult() = ActionExecutionResult(
         success = false,
         spokenFeedback = "El servicio de accesibilidad de VozAgent no está activado. Actívalo en Ajustes."

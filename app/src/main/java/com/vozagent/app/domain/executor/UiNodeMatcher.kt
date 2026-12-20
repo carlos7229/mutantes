@@ -80,13 +80,19 @@ object UiNodeMatcher {
 
         var bestBaseScore = 0.0
         for (label in candidates) {
+            val labelTokens = label.split(" ").filter { it.isNotBlank() }.toSet()
+            val tokenCoverage = if (queryTokens.isEmpty()) 0.0 else {
+                labelTokens.size.toDouble() / queryTokens.size.toDouble()
+            }
+            val charCoverage = if (normQuery.isEmpty()) 0.0 else {
+                label.length.toDouble() / normQuery.length.toDouble()
+            }
             val base = when {
                 label == normQuery -> 1.0
                 label.startsWith(normQuery) -> 0.92
                 label.contains(normQuery) -> 0.85
-                normQuery.contains(label) && label.length >= 3 -> 0.78
+                normQuery.contains(label) && label.length >= 3 && (tokenCoverage >= 0.50 || charCoverage >= 0.55) -> 0.78
                 else -> {
-                    val labelTokens = label.split(" ").filter { it.isNotBlank() }.toSet()
                     val overlap = if (queryTokens.isEmpty() || labelTokens.isEmpty()) {
                         0.0
                     } else {

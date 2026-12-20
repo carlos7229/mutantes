@@ -141,12 +141,33 @@ class AndroidDeviceActionExecutor(
             val launchIntent = pm.getLaunchIntentForPackage(bestMatch.first)
                 ?: return@withContext ActionExecutionResult(false, "No pude abrir ${bestMatch.second}.")
 
+            val previousPkg = accessibilityGateway.currentPackageName()
             val launched = launchIntent(launchIntent)
-            if (launched) {
-                ActionExecutionResult(true, "Abriendo ${bestMatch.second}.")
-            } else {
-                ActionExecutionResult(false, "Falló al abrir ${bestMatch.second}.")
+            if (!launched) {
+                return@withContext ActionExecutionResult(false, "Falló al abrir ${bestMatch.second}.")
             }
+
+            // Wait briefly for the target app to reach foreground so follow-up screen analysis sees the new app
+            if (accessibilityGateway.isConnected.value && previousPkg != bestMatch.first) {
+                var switched = false
+                repeat(5) {
+                    kotlinx.coroutines.delay(150L)
+                    val nowPkg = accessibilityGateway.currentPackageName()
+                    if (nowPkg != null && nowPkg != previousPkg) {
+                        switched = true
+                        return@repeat
+                    }
+                }
+                if (!switched && previousPkg == context.packageName) {
+                    return@withContext ActionExecutionResult(
+                        success = false,
+                        spokenFeedback = "Intenté abrir ${bestMatch.second}, pero Android no cambió la pantalla. " +
+                            "Verifica que VozAgent tenga permiso de inicio en segundo plano o ábrela manualmente."
+                    )
+                }
+            }
+
+            ActionExecutionResult(true, "Abrí ${bestMatch.second}.")
         }
 
     private fun adjustVolume(direction: VolumeDirection): ActionExecutionResult {
@@ -247,14 +268,19 @@ class AndroidDeviceActionExecutor(
     }
 
     private fun performWebSearch(query: String): ActionExecutionResult {
-        val intent = Intent(Intent.ACTION_WEB_SEARCH).apply {
+        val searchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
             putExtra(SearchManager.QUERY, query)
         }
-        val ok = launchIntent(intent)
+        val ok = launchIntent(searchIntent) || launchIntent(
+            Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
+            )
+        )
         return if (ok) {
-            ActionExecutionResult(true, "Buscando $query.")
+            ActionExecutionResult(true, "Buscando «$query» en Google.")
         } else {
-            ActionExecutionResult(false, "No hay un navegador disponible para buscar.")
+            ActionExecutionResult(false, "No encontré un navegador disponible para buscar «$query».")
         }
     }
 
@@ -269,9 +295,14 @@ class AndroidDeviceActionExecutor(
         }
     }
 
-    private fun launchIntent(intent: Intent): Boolean = runCatching {
+    private fun launchIntent(intent: Intent): Boolean {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        true
-    }.getOrDefault(false)
+        if (com.vozagent.app.service.AccessibilityBridge.launchActivityViaAccessibility(intent)) {
+            return true
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
 }

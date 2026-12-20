@@ -43,17 +43,21 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         utterance: String,
         screenSnapshot: UiScreenSnapshot?
     ): AgentActionPlan? {
-        val correctedRaw = SpanishPhoneticCorrector.correct(utterance)
+        val correctedRaw = stripLeadingFillers(SpanishPhoneticCorrector.correct(utterance))
         if (correctedRaw.isBlank()) return null
 
-        // 1. Try multi-step split first when chain connectors or comma-separated actions are present
+        // 0. Check composite single-intent phrases first (e.g. "google y busca noticias de mañana",
+        //    "envíale un mensaje a amor diciendo hola") before splitting on "y"
+        matchCompositeNaturalIntent(correctedRaw, screenSnapshot)?.let { return it }
+
+        // 1. Try multi-step split when chain connectors or comma-separated actions are present
         val clauses = splitChainedClauses(correctedRaw)
         if (clauses.size > 1) {
             val combinedActions = mutableListOf<AgentAction>()
             val summaries = mutableListOf<String>()
 
             for ((index, clause) in clauses.withIndex()) {
-                val subPlan = interpretSingleClause(clause) ?: return null
+                val subPlan = interpretSingleClause(clause, screenSnapshot) ?: return null
                 combinedActions.addAll(subPlan.actions)
                 summaries.add(subPlan.summary)
 
@@ -93,7 +97,7 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         }
 
         // 2. Single command fast-path
-        return interpretSingleClause(correctedRaw)
+        return interpretSingleClause(correctedRaw, screenSnapshot)
     }
 
     internal fun splitChainedClauses(raw: String): List<String> {
@@ -127,7 +131,130 @@ class RuleBasedSpanishInterpreter : CommandInterpreter {
         "a ver ", "entonces ", "pues ", "eh ", "este "
     )
 
-    private fun interpretSingleClause(rawClause: String): AgentActionPlan? {
+    private fun matchCompositeNaturalIntent(
+        raw: String,
+        screenSnapshot: UiScreenSnapshot?
+    ): AgentActionPlan? {
+        val norm = SpanishTextNormalizer.normalize(raw)
+        if (norm.isBlank()) return null
+
+        // 1. Natural Google / Chrome web search:
+        //    "google y busca noticias de mañana", "abre google y busca clima", "en google busca clima", "busca clima en google"
+        val webSearchPatterns = listOf(
+            Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(?:google|chrome)\s+(?:y\s+|para\s+)?(?:busca|buscar|investiga|consulta)\s+(.+)$"""),
+            Regex("""^en\s+(?:google|chrome|internet)\s+(?:busca|buscar|investiga)\s+(.+)$"""),
+            Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(?:google|chrome|internet)$""")
+        )
+        for (regex in webSearchPatterns) {
+            val match = regex.find(norm)
+            if (match != null) {
+                val query = match.groupValues[1].trim()
+                if (query.isNotBlank()) {
+                    return plan(AgentAction.WebSearch(query), "Buscar \"$query\" en Google", raw)
+                }
+            }
+        }
+
+        // 2. Natural in-app media search: "youtube y busca salsa", "busca salsa en youtube", "en spotify busca rock"
+        val appSearchPatterns = listOf(
+            Regex("""^(?:abre\s+|abrir\s+|ve\s+a\s+|entra\s+a\s+)?(youtube|spotify|instagram|facebook|maps|mapas)\s+(?:y\s+|para\s+)?(?:busca|buscar|pon|reproduce)\s+(.+)$"""),
+            Regex("""^en\s+(youtube|spotify|instagram|facebook|maps|mapas)\s+(?:busca|buscar|pon|reproduce)\s+(.+)$""")
+        )
+        for (regex in appSearchPatterns) {
+            val match = regex.find(norm)
+            if (match != null) {
+                val appName = match.groupValues[1].trim()
+                val query = match.groupValues[2].trim()
+                if (query.isNotBlank()) {
+                    val alreadyInApp = screenSnapshot?.packageName?.lowercase()?.contains(appName) == true
+                    val actions = if (alreadyInApp) {
+                        listOf(AgentAction.SearchInApp(query = query, openMatch = true))
+                    } else {
+                        listOf(
+                            AgentAction.OpenApp(appName),
+                            AgentAction.WaitForUi(2000L, "Esperando a que abra $appName"),
+                            AgentAction.SearchInApp(query = query, openMatch = true)
+                        )
+                    }
+                    return AgentActionPlan(
+                        actions = actions,
+                        source = InterpretationSource.RULE_ENGINE,
+                        confidence = 0.96f,
+                        summary = if (alreadyInApp) "Buscar \"$query\"" else "Abrir \"$appName\" → Buscar \"$query\"",
+                        rawUtterance = raw
+                    )
+                }
+            }
+        }
+
+        val reverseAppSearch = Regex("""^(?:busca|buscar)\s+(.+?)\s+en\s+(youtube|spotify|instagram|facebook|maps|mapas|gmail|contactos)$""")
+            .find(norm)
+        if (reverseAppSearch != null) {
+            val query = reverseAppSearch.groupValues[1].trim()
+            val appName = reverseAppSearch.groupValues[2].trim()
+            if (query.isNotBlank()) {
+                val alreadyInApp = screenSnapshot?.packageName?.lowercase()?.contains(appName) == true
+                val actions = if (alreadyInApp) {
+                    listOf(AgentAction.SearchInApp(query = query, openMatch = true))
+                } else {
+                    listOf(
+                        AgentAction.OpenApp(appName),
+                        AgentAction.WaitForUi(2000L, "Esperando a que abra $appName"),
+                        AgentAction.SearchInApp(query = query, openMatch = true)
+                    )
+                }
+                return AgentActionPlan(
+                    actions = actions,
+                    source = InterpretationSource.RULE_ENGINE,
+                    confidence = 0.96f,
+                    summary = if (alreadyInApp) "Buscar \"$query\"" else "Abrir \"$appName\" → Buscar \"$query\"",
+                    rawUtterance = raw
+                )
+            }
+        }
+
+        // 3. Natural direct message with explicit recipient AND message text:
+        //    "envíale un mensaje a amor diciendo ya voy llegando"
+        val directMsgMatch = Regex(
+            """^(?:envia(?:le)?|manda(?:le)?|escribe(?:le)?)\s+(?:un\s+mensaje\s+)?a\s+(.+?)\s+(?:por\s+(whatsapp|telegram)\s+)?(?:diciendo|que\s+diga|con\s+el\s+texto)\s+(.+)$"""
+        ).find(norm)
+        if (directMsgMatch != null) {
+            val contact = directMsgMatch.groupValues[1]
+                .replace(Regex("""\ben\s+(whatsapp|telegram)$"""), "")
+                .trim()
+                .removeLeadingArticles()
+            val explicitApp = directMsgMatch.groupValues[2].trim().ifBlank {
+                if (norm.contains("telegram")) "telegram" else "whatsapp"
+            }
+            val messageText = directMsgMatch.groupValues[3].trim()
+            if (contact.isNotBlank() && messageText.isNotBlank()) {
+                val alreadyInMessaging = screenSnapshot?.packageName?.lowercase()?.contains(explicitApp) == true
+                val actions = buildList {
+                    if (!alreadyInMessaging) {
+                        add(AgentAction.OpenApp(explicitApp))
+                        add(AgentAction.WaitForUi(2000L, "Esperando a que abra $explicitApp"))
+                    }
+                    add(AgentAction.SearchInApp(query = contact, openMatch = true))
+                    add(AgentAction.WaitForUi(900L, "Esperando chat de $contact"))
+                    add(AgentAction.TypeText(text = messageText, submit = true))
+                }
+                return AgentActionPlan(
+                    actions = actions,
+                    source = InterpretationSource.RULE_ENGINE,
+                    confidence = 0.95f,
+                    summary = "Mensaje a \"$contact\": \"$messageText\"",
+                    rawUtterance = raw
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun interpretSingleClause(
+        rawClause: String,
+        screenSnapshot: UiScreenSnapshot? = null
+    ): AgentActionPlan? {
         val raw = stripLeadingFillers(rawClause.trim())
         val norm = SpanishTextNormalizer.normalize(raw)
         if (norm.isBlank()) return null

@@ -22,6 +22,13 @@ sealed interface NotFoundRecoveryReply {
     data object Cancel : NotFoundRecoveryReply
 }
 
+sealed interface ClarificationReply {
+    data object AcceptProposal : ClarificationReply
+    data object ReadScreen : ClarificationReply
+    data object Cancel : ClarificationReply
+    data class NewCommand(val text: String) : ClarificationReply
+}
+
 /**
  * Pure-Kotlin natural Spanish reply interpreter for VozAgent's guided conversation turns
  * (disambiguation, send confirmation/editing, and not-found recovery).
@@ -188,6 +195,31 @@ object GuidedDialogParser {
         } else {
             NotFoundRecoveryReply.Cancel
         }
+    }
+
+    fun parseClarificationReply(rawUtterance: String): ClarificationReply {
+        val raw = rawUtterance.trim()
+        val norm = SpanishTextNormalizer.normalize(raw)
+        if (norm.isBlank() || norm in cancelWords || norm == "listo" || norm.startsWith("cancel")) {
+            return ClarificationReply.Cancel
+        }
+        if (norm in setOf(
+                "lee la pantalla", "leer pantalla", "leer la pantalla",
+                "que hay", "que ves", "que hay en pantalla", "lee"
+            )
+        ) {
+            return ClarificationReply.ReadScreen
+        }
+        val acceptPhrases = setOf(
+            "si", "claro", "dale", "hazlo", "ok", "okay", "vale", "de acuerdo", "adelante",
+            "perfecto", "si por favor", "por favor", "si abre", "si abrir", "si abrir chat",
+            "si buscar", "si buscar en google", "buscar eso", "buscar aqui", "buscar en chats",
+            "escribir borrador"
+        )
+        if (norm in acceptPhrases || norm.startsWith("si ")) {
+            return ClarificationReply.AcceptProposal
+        }
+        return ClarificationReply.NewCommand(raw)
     }
 
     private fun extractOriginalPayload(raw: String, prefixWordCount: Int): String {
