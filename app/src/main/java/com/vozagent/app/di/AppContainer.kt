@@ -77,16 +77,18 @@ class AppContainer(private val appContext: Context) {
             .use { it.readText() }
             .let { com.vozagent.app.domain.nlu.EmbeddedIntentClassifier.fromJson(it) }
     }.getOrNull()?.also { classifier ->
-        // Replay persisted user corrections & successful executions so on-device ML learning survives restarts!
-        adaptiveMemoryRepository.snapshot.value.trainingExamples
-            .asReversed()
-            .filter { it.source != com.vozagent.app.domain.memory.TrainingExampleSource.SEED_INITIAL }
-            .forEach { ex ->
-                localLlmInterpreterPlaceholderParseIntent(ex.expectedPlanJson)?.let { intent ->
-                    val lr = if (ex.source == com.vozagent.app.domain.memory.TrainingExampleSource.USER_CORRECTION) 0.28 else 0.10
-                    classifier.reinforceExample(ex.userUtterance, intent, learningRate = lr)
+        // Replay persisted user corrections & successful executions in background so startup is instant
+        applicationScope.launch(Dispatchers.Default) {
+            adaptiveMemoryRepository.snapshot.value.trainingExamples
+                .asReversed()
+                .filter { it.source != com.vozagent.app.domain.memory.TrainingExampleSource.SEED_INITIAL }
+                .forEach { ex ->
+                    localLlmInterpreterPlaceholderParseIntent(ex.expectedPlanJson)?.let { intent ->
+                        val lr = if (ex.source == com.vozagent.app.domain.memory.TrainingExampleSource.USER_CORRECTION) 0.28 else 0.10
+                        classifier.reinforceExample(ex.userUtterance, intent, learningRate = lr)
+                    }
                 }
-            }
+        }
     }
 
     private fun localLlmInterpreterPlaceholderParseIntent(planJson: String): String? = runCatching {

@@ -192,21 +192,20 @@ class VoskSpeechEngine : SpeechRecognitionEngine {
      * or open Spanish vocabulary (null). Restarts recognizer cleanly if already listening.
      */
     suspend fun configureWakeWordGrammar(wakeWord: String?) = mutex.withLock {
-        val normalized = wakeWord?.trim()?.takeIf { it.isNotBlank() }
-        if (currentGrammarWakeWord == normalized) return@withLock
-        currentGrammarWakeWord = normalized
-        if (_isListening.value && model != null) {
-            withContext(Dispatchers.IO) {
-                runCatching { startInternalLocked() }
-            }
-        }
+        currentGrammarWakeWord = wakeWord?.trim()?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun startListening(): Result<Unit> = mutex.withLock {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (_isListening.value && speechService != null) return@runCatching
-                startInternalLocked()
+                try {
+                    startInternalLocked()
+                } catch (_: Exception) {
+                    // Brief retry if Android AudioRecord is still releasing from previous engine
+                    kotlinx.coroutines.delay(320L)
+                    startInternalLocked()
+                }
             }.onFailure {
                 _isListening.value = false
             }
@@ -219,15 +218,10 @@ class VoskSpeechEngine : SpeechRecognitionEngine {
 
         stopInternal()
 
-        val wakeGrammar = currentGrammarWakeWord
-        val recognizer = if (!wakeGrammar.isNullOrBlank()) {
-            val grammarJson = VoskJsonParser.buildWakeWordGrammarJson(wakeGrammar)
-            runCatching { Recognizer(activeModel, SAMPLE_RATE_HZ, grammarJson) }
-                .getOrElse { Recognizer(activeModel, SAMPLE_RATE_HZ) }
-        } else {
-            Recognizer(activeModel, SAMPLE_RATE_HZ).apply {
-                runCatching { setMaxAlternatives(MAX_ALTERNATIVES) }
-            }
+        // Always use open-vocabulary Spanish + N-best alternatives so wake-word phrases
+        // ("oye agente ...", "hola agente") are never swallowed by a strict [unk] grammar.
+        val recognizer = Recognizer(activeModel, SAMPLE_RATE_HZ).apply {
+            runCatching { setMaxAlternatives(MAX_ALTERNATIVES) }
         }
 
         val service = SpeechService(recognizer, SAMPLE_RATE_HZ)

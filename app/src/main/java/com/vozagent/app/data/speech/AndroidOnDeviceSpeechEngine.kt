@@ -193,23 +193,28 @@ class AndroidOnDeviceSpeechEngine(
                 }
             }
 
-            // 2. Transient AudioRecord handoff error right after Vosk stops: retry up to 2 times cleanly
-            if (error == SpeechRecognizer.ERROR_AUDIO && consecutiveAudioErrors < 2) {
+            // 2. Transient AudioRecord / Client / Busy errors: retry briefly, then hand back to Vosk!
+            if (error == SpeechRecognizer.ERROR_AUDIO ||
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+            ) {
                 consecutiveAudioErrors++
-                destroyRecognizerOnMain()
-                scheduleRestart(delayMs = 350L)
+                if (consecutiveAudioErrors <= 2) {
+                    destroyRecognizerOnMain()
+                    scheduleRestart(delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 420L else 300L)
+                } else {
+                    _isListening.value = false
+                    _events.tryEmit(SpeechEvent.Error(describeError(error)))
+                }
                 return
             }
 
-            // 3. Normal recoverable silence / no-match / busy errors
+            // 3. Normal recoverable silence / no-match timeouts
             val recoverable = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                error == SpeechRecognizer.ERROR_CLIENT ||
-                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
 
             if (recoverable) {
-                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 450L else 220L
-                scheduleRestart(delayMs = backoff)
+                scheduleRestart(delayMs = 220L)
             } else {
                 _isListening.value = false
                 _events.tryEmit(SpeechEvent.Error(describeError(error)))
