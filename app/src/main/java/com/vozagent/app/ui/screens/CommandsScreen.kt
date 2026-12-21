@@ -91,11 +91,13 @@ private val defaultCommandCatalog = listOf(
 fun CommandsScreen(
     history: List<CommandExecutionRecord>,
     onRunCommand: (String) -> Unit,
-    onTeachCorrection: (originalUtterance: String, correctedCommand: String) -> Unit,
+    onTeachCorrection: (originalUtterance: String, correctedCommand: String, executeAfterSave: Boolean) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var teachingRecord by remember { mutableStateOf<CommandExecutionRecord?>(null) }
+    var manualSpokenTrigger by remember { mutableStateOf("") }
+    var manualTargetAction by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = modifier
@@ -109,10 +111,107 @@ fun CommandsScreen(
                 style = MaterialTheme.typography.headlineMedium
             )
             Text(
-                text = "Toca cualquier comando para probarlo, o pulsa «Enseñar» en el historial para que VozAgent aprenda de tu uso.",
+                text = "Enseña nuevas órdenes manualmente, ejecútalas al instante para probarlas o corrige cualquier comando del historial.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.School,
+                            contentDescription = null,
+                            tint = EmeraldPulse,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Enseñar y ejecutar manualmente",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    OutlinedTextField(
+                        value = manualSpokenTrigger,
+                        onValueChange = { manualSpokenTrigger = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Cuando yo diga...") },
+                        placeholder = { Text("Ej: escríbele a mi amor") },
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    OutlinedTextField(
+                        value = manualTargetAction,
+                        onValueChange = { manualTargetAction = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("VozAgent debe hacer...") },
+                        placeholder = { Text("Ej: abre WhatsApp y busca el chat Amor") },
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val templates = listOf(
+                            "WhatsApp + chat" to "abre WhatsApp y busca el chat ",
+                            "Abrir app" to "abre ",
+                            "Tocar botón" to "toca ",
+                            "Escribir texto" to "escribe ",
+                            "Google" to "busca en Google "
+                        )
+                        templates.forEach { (label, prefix) ->
+                            AssistChip(
+                                onClick = { manualTargetAction = prefix },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                onTeachCorrection(manualSpokenTrigger, manualTargetAction, false)
+                                manualSpokenTrigger = ""
+                                manualTargetAction = ""
+                            },
+                            enabled = manualSpokenTrigger.isNotBlank() && manualTargetAction.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Solo guardar")
+                        }
+                        Button(
+                            onClick = {
+                                val trig = manualSpokenTrigger
+                                val act = manualTargetAction
+                                manualSpokenTrigger = ""
+                                manualTargetAction = ""
+                                onTeachCorrection(trig, act, true)
+                            },
+                            enabled = manualSpokenTrigger.isNotBlank() && manualTargetAction.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Guardar y ejecutar")
+                        }
+                    }
+                }
+            }
         }
 
         items(defaultCommandCatalog) { category ->
@@ -197,8 +296,8 @@ fun CommandsScreen(
         TeachCorrectionDialog(
             originalUtterance = rec.utterance,
             onDismiss = { teachingRecord = null },
-            onSave = { corrected ->
-                onTeachCorrection(rec.utterance, corrected)
+            onSave = { corrected, executeNow ->
+                onTeachCorrection(rec.utterance, corrected, executeNow)
                 teachingRecord = null
             }
         )
@@ -283,7 +382,7 @@ private fun HistoryCard(
 private fun TeachCorrectionDialog(
     originalUtterance: String,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit
+    onSave: (String, Boolean) -> Unit
 ) {
     var targetCommand by remember { mutableStateOf("") }
 
@@ -305,18 +404,26 @@ private fun TeachCorrectionDialog(
                     shape = RoundedCornerShape(12.dp)
                 )
                 Text(
-                    text = "Se aprende de inmediato de forma local y también se guarda en tu dataset .jsonl para entrenar tu propio LoRA gratis.",
+                    text = "Se aprende de inmediato en el modelo ML local, en tu memoria adaptativa y en tu dataset .jsonl.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onSave(targetCommand) },
-                enabled = targetCommand.isNotBlank()
-            ) {
-                Text("Guardar aprendizaje")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { onSave(targetCommand, false) },
+                    enabled = targetCommand.isNotBlank()
+                ) {
+                    Text("Solo guardar")
+                }
+                Button(
+                    onClick = { onSave(targetCommand, true) },
+                    enabled = targetCommand.isNotBlank()
+                ) {
+                    Text("Guardar y ejecutar")
+                }
             }
         },
         dismissButton = {

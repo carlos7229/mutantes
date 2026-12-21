@@ -156,10 +156,19 @@ class VozAgentViewModel(
         }
     }
 
-    fun teachCorrection(originalUtterance: String, correctedCommand: String) {
+    fun teachCorrection(
+        originalUtterance: String,
+        correctedCommand: String,
+        executeAfterSave: Boolean = false
+    ) {
         viewModelScope.launch {
             val feedback = container.orchestrator.teachCorrection(originalUtterance, correctedCommand)
-            transientMessageFlow.value = feedback
+            if (executeAfterSave) {
+                val execResult = container.orchestrator.submitTextCommand(correctedCommand)
+                transientMessageFlow.value = "$feedback\nResultado: ${execResult.spokenFeedback}"
+            } else {
+                transientMessageFlow.value = feedback
+            }
         }
     }
 
