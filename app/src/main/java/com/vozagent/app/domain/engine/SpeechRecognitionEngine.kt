@@ -20,6 +20,10 @@ interface SpeechRecognitionEngine {
     val engineName: String
     val isModelLoaded: StateFlow<Boolean>
     val isListening: StateFlow<Boolean>
+    val audioLevel: StateFlow<Float>
+        get() = DEFAULT_AUDIO_LEVEL
+    val audioHealthNote: StateFlow<String?>
+        get() = DEFAULT_HEALTH_NOTE
     val isOnDeviceSystemAvailable: Boolean
         get() = false
     val events: Flow<SpeechEvent>
@@ -30,4 +34,9 @@ interface SpeechRecognitionEngine {
     suspend fun setMutedForTts(muted: Boolean) = Unit
     suspend fun stopListening()
     fun release()
+
+    companion object {
+        private val DEFAULT_AUDIO_LEVEL = kotlinx.coroutines.flow.MutableStateFlow(0f)
+        private val DEFAULT_HEALTH_NOTE = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }
 }

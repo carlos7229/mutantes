@@ -313,6 +313,8 @@ data class AgentRuntimeSnapshot(
     val isAccessibilityConnected: Boolean = false,
     val activeSpeechEngineLabel: String = "Híbrido (Vosk + On-Device)",
     val onDeviceSttAvailable: Boolean = false,
+    val audioLevel: Float = 0f,
+    val audioHealthNote: String? = null,
     val localLlmAvailable: Boolean = false,
     val localLlmProviderName: String = "Sin modelo LLM cargado",
     val history: List<CommandExecutionRecord> = emptyList()

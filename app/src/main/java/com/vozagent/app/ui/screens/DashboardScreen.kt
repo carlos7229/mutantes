@@ -68,6 +68,7 @@ fun DashboardScreen(
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onOpenModelSetup: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -137,6 +138,7 @@ fun DashboardScreen(
             ) {
                 VoiceOrb(
                     state = runtime.state,
+                    audioLevel = runtime.audioLevel,
                     onClick = onPushToTalk
                 )
 
@@ -149,13 +151,51 @@ fun DashboardScreen(
                 )
 
                 if (runtime.isServiceRunning) {
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "Motor activo: ${runtime.activeSpeechEngineLabel}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val levelPct = (runtime.audioLevel.coerceIn(0f, 1f) * 100).toInt()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(0.85f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Mic",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { runtime.audioLevel.coerceIn(0.02f, 1f) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(6.dp),
+                            color = if (levelPct > 8) EmeraldPulse else MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "$levelPct%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (levelPct > 8) EmeraldPulse else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    runtime.audioHealthNote?.takeIf { it.isNotBlank() }?.let { note ->
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val isWarning = note.contains("silenci", ignoreCase = true) ||
+                            note.contains("error", ignoreCase = true) ||
+                            note.contains("falló", ignoreCase = true) ||
+                            note.contains("bloqueado", ignoreCase = true)
+                        Text(
+                            text = note,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isWarning) RoseError else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
 
                 val transcript = runtime.partialTranscript.ifBlank { runtime.lastUtterance }
@@ -358,6 +398,19 @@ fun DashboardScreen(
                     ready = uiState.readiness.hasNotificationPermission,
                     actionLabel = "Permitir",
                     onAction = onRequestNotificationPermission
+                )
+
+                ReadinessRow(
+                    icon = Icons.Rounded.Shield,
+                    title = "Sin restricción de batería (ColorOS)",
+                    subtitle = if (uiState.readiness.isIgnoringBatteryOptimizations) {
+                        "Ejecución en segundo plano protegida"
+                    } else {
+                        "Evita que ColorOS cierre el micrófono en segundo plano"
+                    },
+                    ready = uiState.readiness.isIgnoringBatteryOptimizations,
+                    actionLabel = "Ajustes",
+                    onAction = onOpenBatterySettings
                 )
             }
         }

@@ -11,6 +11,8 @@ import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import com.vozagent.app.domain.diagnostics.DiagnosticBlackBox
+import com.vozagent.app.domain.diagnostics.DiagnosticCategory
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
 import com.vozagent.app.domain.model.SpeechEvent
 import com.vozagent.app.domain.nlu.SpanishPhoneticCorrector
@@ -38,7 +40,8 @@ import java.util.Locale
  * Spanish neural pack in 1 tap without granting INTERNET permission to VozAgent.
  */
 class AndroidOnDeviceSpeechEngine(
-    private val context: Context
+    private val context: Context,
+    private val blackBox: DiagnosticBlackBox? = null
 ) : SpeechRecognitionEngine {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -75,6 +78,12 @@ class AndroidOnDeviceSpeechEngine(
 
     private val _isListening = MutableStateFlow(false)
     override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _audioLevel = MutableStateFlow(0f)
+    override val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
+    private val _audioHealthNote = MutableStateFlow<String?>(null)
+    override val audioHealthNote: StateFlow<String?> = _audioHealthNote.asStateFlow()
 
     private val _events = MutableSharedFlow<SpeechEvent>(
         replay = 0,
@@ -122,13 +131,21 @@ class AndroidOnDeviceSpeechEngine(
         override fun onReadyForSpeech(params: Bundle?) {
             consecutiveAudioErrors = 0
             _isListening.value = true
+            _audioHealthNote.value = "Micrófono activo ($engineName)"
+            blackBox?.log(DiagnosticCategory.SPEECH, "Android STT listo", engineName)
             _events.tryEmit(SpeechEvent.Ready)
         }
 
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
+
+        override fun onRmsChanged(rmsdB: Float) {
+            _audioLevel.value = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+        }
+
         override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
+        override fun onEndOfSpeech() {
+            _audioLevel.value = 0f
+        }
 
         override fun onPartialResults(partialResults: Bundle?) {
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -140,6 +157,7 @@ class AndroidOnDeviceSpeechEngine(
 
         override fun onResults(results: Bundle?) {
             consecutiveAudioErrors = 0
+            _audioLevel.value = 0f
             val matches = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.map { SpanishPhoneticCorrector.correct(it) }
@@ -148,6 +166,7 @@ class AndroidOnDeviceSpeechEngine(
                 .orEmpty()
 
             if (matches.isNotEmpty()) {
+                blackBox?.log(DiagnosticCategory.SPEECH, "Android STT final: «${matches.first()}»", engineName)
                 _events.tryEmit(
                     SpeechEvent.FinalResult(
                         text = matches.first(),
@@ -163,10 +182,13 @@ class AndroidOnDeviceSpeechEngine(
         }
 
         override fun onError(error: Int) {
+            _audioLevel.value = 0f
             if (!shouldKeepListening) {
                 _isListening.value = false
                 return
             }
+
+            blackBox?.log(DiagnosticCategory.SPEECH, "Android STT onError($error)", describeError(error))
 
             // 1. On-Device SODA failed with language/server/support error -> cycle Spanish locales,
             //    and if none are installed on-device, seamlessly drop to Tier 2 (Android System RecognitionService)!
@@ -187,6 +209,8 @@ class AndroidOnDeviceSpeechEngine(
                 if (!useSystemServiceFallback && SpeechRecognizer.isRecognitionAvailable(context)) {
                     useSystemServiceFallback = true
                     activeLanguageTag = defaultSpanishLocaleTag()
+                    _audioHealthNote.value = "Cambiando a Reconocimiento de Voz del Sistema"
+                    blackBox?.log(DiagnosticCategory.SPEECH, "Android STT Tier 1 -> Tier 2 fallback", activeLanguageTag)
                     destroyRecognizerOnMain()
                     scheduleRestart(delayMs = 180L)
                     return
@@ -204,6 +228,7 @@ class AndroidOnDeviceSpeechEngine(
                     scheduleRestart(delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 420L else 300L)
                 } else {
                     _isListening.value = false
+                    _audioHealthNote.value = "${describeError(error)} — cambiando a Vosk"
                     _events.tryEmit(SpeechEvent.Error(describeError(error)))
                 }
                 return
@@ -217,6 +242,7 @@ class AndroidOnDeviceSpeechEngine(
                 scheduleRestart(delayMs = 220L)
             } else {
                 _isListening.value = false
+                _audioHealthNote.value = describeError(error)
                 _events.tryEmit(SpeechEvent.Error(describeError(error)))
             }
         }
@@ -252,6 +278,7 @@ class AndroidOnDeviceSpeechEngine(
         cancelPendingRestart()
         destroyRecognizerOnMain()
         _isListening.value = false
+        _audioLevel.value = 0f
     }
 
     override fun release() {

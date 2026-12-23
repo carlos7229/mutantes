@@ -41,17 +41,22 @@ class AppContainer(private val appContext: Context) {
 
     val adaptiveMemoryRepository: FileAdaptiveMemoryRepository = FileAdaptiveMemoryRepository(appContext)
 
+    val diagnosticBlackBox: com.vozagent.app.domain.diagnostics.DiagnosticBlackBox =
+        com.vozagent.app.domain.diagnostics.DiagnosticBlackBox()
+
     val modelManager: VoskModelManager = VoskModelManager(appContext)
 
-    private val voskSpeechEngine: VoskSpeechEngine = VoskSpeechEngine()
+    private val voskSpeechEngine: VoskSpeechEngine = VoskSpeechEngine(blackBox = diagnosticBlackBox)
     private val androidOnDeviceSpeechEngine: AndroidOnDeviceSpeechEngine =
-        AndroidOnDeviceSpeechEngine(appContext)
+        AndroidOnDeviceSpeechEngine(appContext, blackBox = diagnosticBlackBox)
 
     private val hybridSpeechEngine: HybridSpeechEngine = HybridSpeechEngine(
         scope = applicationScope,
         voskEngine = voskSpeechEngine,
         onDeviceEngine = androidOnDeviceSpeechEngine,
-        settingsFlow = settingsRepository.settings
+        settingsFlow = settingsRepository.settings,
+        context = appContext,
+        blackBox = diagnosticBlackBox
     )
 
     val speechEngine: SpeechRecognitionEngine = hybridSpeechEngine
@@ -152,6 +157,7 @@ class AppContainer(private val appContext: Context) {
         settingsFlow = settingsRepository.settings,
         adaptiveMemory = adaptiveMemoryRepository,
         embeddedClassifier = embeddedIntentClassifier,
+        blackBox = diagnosticBlackBox,
         localLlmAvailableProvider = { localLlmInterpreter.isAvailable },
         localLlmNameProvider = { localLlmInterpreter.providerName },
         onRequestStopService = { VozListeningService.stop(appContext) }

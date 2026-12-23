@@ -13,8 +13,8 @@ android {
         applicationId = "com.vozagent.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "2.2.2-offline"
+        versionCode = 16
+        versionName = "2.3.0-offline"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

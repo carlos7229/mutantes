@@ -52,6 +52,7 @@ class AgentOrchestrator(
     private val settingsFlow: StateFlow<AgentSettings>,
     private val adaptiveMemory: com.vozagent.app.domain.memory.AdaptiveMemoryRepository? = null,
     private val embeddedClassifier: com.vozagent.app.domain.nlu.EmbeddedIntentClassifier? = null,
+    private val blackBox: com.vozagent.app.domain.diagnostics.DiagnosticBlackBox? = null,
     private val localLlmAvailableProvider: () -> Boolean = { false },
     private val localLlmNameProvider: () -> String = { "Sin modelo LLM cargado" },
     private val onRequestStopService: () -> Unit = {},
@@ -176,6 +177,25 @@ class AgentOrchestrator(
         scope.launch {
             accessibilityGateway.isConnected.collect { connected ->
                 _runtime.update { it.copy(isAccessibilityConnected = connected) }
+                blackBox?.log(
+                    com.vozagent.app.domain.diagnostics.DiagnosticCategory.ACCESSIBILITY,
+                    if (connected) "Servicio de Accesibilidad conectado" else "Servicio de Accesibilidad desconectado"
+                )
+            }
+        }
+        scope.launch {
+            speechEngine.audioLevel.collect { level ->
+                _runtime.update { it.copy(audioLevel = level) }
+            }
+        }
+        scope.launch {
+            speechEngine.audioHealthNote.collect { note ->
+                _runtime.update {
+                    it.copy(
+                        audioHealthNote = note,
+                        activeSpeechEngineLabel = speechEngine.engineName
+                    )
+                }
             }
         }
         scope.launch {
@@ -688,6 +708,20 @@ class AgentOrchestrator(
             plan = buildContextualScreenPlan(matchedUtterance, snapshot, screenContext)
         }
 
+        if (plan != null && snapshot != null) {
+            blackBox?.log(
+                com.vozagent.app.domain.diagnostics.DiagnosticCategory.NLU,
+                "Plan [${plan.source.name} ${(plan.confidence * 100).toInt()}%]: ${plan.summary}",
+                "app=${screenContext.appDisplayName}, actions=${plan.actions.size}"
+            )
+        } else if (plan == null && snapshot != null) {
+            blackBox?.log(
+                com.vozagent.app.domain.diagnostics.DiagnosticCategory.NLU,
+                "Sin plan directo para «$primaryUtterance»",
+                "app=${screenContext.appDisplayName}, nodes=${snapshot.nodes.size}"
+            )
+        }
+
         if (plan == null) {
             val latency = (clockMillis() - startedAt).coerceAtLeast(0L)
             if (settingsFlow.value.guidedConfirmationEnabled) {
@@ -1175,6 +1209,11 @@ class AgentOrchestrator(
     private suspend fun activateAfterWakeWord() {
         isAwakeForCommand = true
         isFollowUpSession = false
+        blackBox?.log(
+            com.vozagent.app.domain.diagnostics.DiagnosticCategory.WAKE_WORD,
+            "Wake-word activado -> cambiando a modo comando",
+            "engine=${speechEngine.engineName}"
+        )
         // Release Vosk mic FIRST while TTS speaks so AudioFlinger cleanly hands off to Android On-Device STT
         speechEngine.setMutedForTts(true)
         speechEngine.setListeningProfile(ListeningProfile.ACTIVE_COMMAND)

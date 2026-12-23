@@ -39,10 +39,12 @@ fun VozAgentApp(
     onRequestNotificationPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onPickModelZip: () -> Unit,
     onPickLocalLlmModel: () -> Unit,
     onPickLoraAdapter: () -> Unit,
-    onExportTrainingDataset: () -> Unit
+    onExportTrainingDataset: () -> Unit,
+    onExportDiagnostics: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -82,6 +84,7 @@ fun VozAgentApp(
                 onRequestNotificationPermission = onRequestNotificationPermission,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 onOpenAppInfoSettings = onOpenAppInfoSettings,
+                onOpenBatterySettings = onOpenBatterySettings,
                 onOpenModelSetup = { selectedTabIndex = VozTab.SETTINGS.ordinal },
                 modifier = Modifier.padding(innerPadding)
             )
@@ -122,6 +125,8 @@ fun VozAgentApp(
                 onRefreshInstalledApps = viewModel::loadInstalledApps,
                 onCommandWindowChanged = viewModel::setCommandWindowSeconds,
                 onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                onExportDiagnostics = onExportDiagnostics,
+                onClearDiagnostics = viewModel::clearDiagnosticLogs,
                 modifier = Modifier.padding(innerPadding)
             )
         }

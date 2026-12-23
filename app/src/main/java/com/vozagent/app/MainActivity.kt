@@ -66,6 +66,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val exportDiagnosticsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.exportDiagnosticsReport(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -93,6 +101,18 @@ class MainActivity : ComponentActivity() {
                             )
                         )
                     },
+                    onOpenBatterySettings = {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }.onFailure {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null)
+                                )
+                            )
+                        }
+                    },
                     onPickModelZip = {
                         pickModelZipLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                     },
@@ -104,6 +124,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onExportTrainingDataset = {
                         exportDatasetLauncher.launch("vozagent-training-dataset.jsonl")
+                    },
+                    onExportDiagnostics = {
+                        exportDiagnosticsLauncher.launch("vozagent-diagnostico.txt")
                     }
                 )
             }

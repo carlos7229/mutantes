@@ -93,12 +93,15 @@ fun SettingsScreen(
     onRefreshInstalledApps: () -> Unit,
     onCommandWindowChanged: (Int) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onExportDiagnostics: () -> Unit,
+    onClearDiagnostics: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
     var wakeWordInput by remember(settings.wakeWord) { mutableStateOf(settings.wakeWord) }
     var showAppGuardDialog by remember { mutableStateOf(false) }
     var showMemoryDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -625,6 +628,59 @@ fun SettingsScreen(
                 }
             }
         }
+
+        // Phase 0: Local Diagnostic Black Box Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Caja Negra Diagnóstica (100% local)",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "Registra audio/micrófono, wake-word, NLU y accesibilidad sin guardar datos financieros ni contraseñas (${uiState.diagnosticEvents.size} eventos).",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { showDiagnosticsDialog = true },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Ver registros")
+                    }
+                    Button(
+                        onClick = onExportDiagnostics,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Exportar .txt")
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDiagnosticsDialog) {
+        DiagnosticsLogDialog(
+            events = uiState.diagnosticEvents,
+            onExport = {
+                showDiagnosticsDialog = false
+                onExportDiagnostics()
+            },
+            onClear = onClearDiagnostics,
+            onDismiss = { showDiagnosticsDialog = false }
+        )
     }
 
     if (showMemoryDialog) {
@@ -921,6 +977,73 @@ private fun AdaptiveMemoryDialog(
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("Cerrar")
+            }
+        }
+    )
+}
+
+@Composable
+private fun DiagnosticsLogDialog(
+    events: List<com.vozagent.app.domain.diagnostics.DiagnosticEvent>,
+    onExport: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val timeFmt = remember { java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Caja Negra (${events.size} eventos)") },
+        text = {
+            if (events.isEmpty()) {
+                Text(
+                    text = "Aún no hay eventos registrados en esta sesión. Inicia la escucha para ver telemetría de audio y voz en vivo.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(events.asReversed().take(80)) { ev ->
+                        val ts = timeFmt.format(java.util.Date(ev.timestampMs))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "[$ts] ${ev.category.name} · ${ev.message}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (ev.detail.isNotBlank()) {
+                                Text(
+                                    text = ev.detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (events.isNotEmpty()) {
+                    TextButton(onClick = onClear) {
+                        Text("Limpiar", color = RoseError)
+                    }
+                    TextButton(onClick = onExport) {
+                        Text("Exportar")
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cerrar")
+                }
             }
         }
     )

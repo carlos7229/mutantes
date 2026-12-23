@@ -1,11 +1,18 @@
 package com.vozagent.app.data.speech
 
+import android.content.Context
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
+import android.os.Build
+import com.vozagent.app.domain.diagnostics.DiagnosticBlackBox
+import com.vozagent.app.domain.diagnostics.DiagnosticCategory
 import com.vozagent.app.domain.engine.ListeningProfile
 import com.vozagent.app.domain.engine.SpeechRecognitionEngine
 import com.vozagent.app.domain.model.AgentSettings
 import com.vozagent.app.domain.model.SpeechEngineMode
 import com.vozagent.app.domain.model.SpeechEvent
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -20,18 +27,24 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
- * Dual-engine coordinator that combines:
- * - **Vosk Offline (constrained wake-word grammar)**: 24/7 beep-free wake-word detection.
- * - **Android On-Device Neural STT**: High-accuracy Spanish command, chaining & dictation capture.
+ * Phase 0 Audio Supervisor & Dual-Engine Coordinator:
+ * - **Vosk Offline (direct AudioRecord + live RMS + ColorOS zero-frame recovery)**
+ * - **Android On-Device Neural STT (Tier 1 SODA + Tier 2 System)**
  *
- * Strictly releases the previous microphone owner BEFORE opening the next one (zero AudioRecord collision),
- * pauses the active mic cleanly during TTS prompts, and exposes the real live active backend label.
+ * Guarantees:
+ * - Strictly releases the previous microphone owner BEFORE opening the next one.
+ * - Monitors Android 10+ `AudioRecordingCallback.isClientSilenced` (zero extra permissions)
+ *   so ColorOS/call/mic preemption is immediately visible in UI & [DiagnosticBlackBox].
+ * - Runs a 3.5 s startup Watchdog on Android STT so a hung system recognizer never leaves
+ *   the app silently deaf — it automatically falls back to Vosk.
  */
 class HybridSpeechEngine(
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val voskEngine: VoskSpeechEngine,
     private val onDeviceEngine: AndroidOnDeviceSpeechEngine,
-    private val settingsFlow: StateFlow<AgentSettings>
+    private val settingsFlow: StateFlow<AgentSettings>,
+    private val context: Context? = null,
+    private val blackBox: DiagnosticBlackBox? = null
 ) : SpeechRecognitionEngine {
 
     private val mutex = Mutex()
@@ -48,15 +61,18 @@ class HybridSpeechEngine(
     @Volatile
     private var isMutedForTts: Boolean = false
     private var lastFallbackNotice: String? = null
+    private var onDeviceWatchdogJob: Job? = null
+    @Volatile
+    private var onDeviceResponded: Boolean = false
 
     override val engineName: String
         get() = when {
             activeBackend == ActiveBackend.ON_DEVICE -> onDeviceEngine.engineName
             activeBackend == ActiveBackend.VOSK && desiredProfile == ListeningProfile.PASSIVE_WAKE_WORD ->
                 if (settingsFlow.value.speechEngineMode == SpeechEngineMode.HYBRID_ON_DEVICE && isOnDeviceSystemAvailable) {
-                    "Híbrido · Vosk (Wake-Word) → ${onDeviceEngine.engineName}"
+                    "Híbrido · Vosk → ${onDeviceEngine.engineName}"
                 } else {
-                    "Vosk Offline (Wake-Word)"
+                    voskEngine.engineName
                 }
             activeBackend == ActiveBackend.VOSK && lastFallbackNotice != null ->
                 "Vosk Respaldo (${lastFallbackNotice})"
@@ -73,6 +89,12 @@ class HybridSpeechEngine(
     private val _isListening = MutableStateFlow(false)
     override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
+    private val _audioLevel = MutableStateFlow(0f)
+    override val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
+    private val _audioHealthNote = MutableStateFlow<String?>(null)
+    override val audioHealthNote: StateFlow<String?> = _audioHealthNote.asStateFlow()
+
     private val _events = MutableSharedFlow<SpeechEvent>(
         replay = 0,
         extraBufferCapacity = 32,
@@ -80,7 +102,11 @@ class HybridSpeechEngine(
     )
     override val events: Flow<SpeechEvent> = _events.asSharedFlow()
 
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+
     init {
+        registerRecordingMonitor()
+
         scope.launch {
             voskEngine.events.collect { event ->
                 if (activeBackend == ActiveBackend.VOSK && !isMutedForTts) {
@@ -93,12 +119,53 @@ class HybridSpeechEngine(
         scope.launch {
             onDeviceEngine.events.collect { event ->
                 if (activeBackend == ActiveBackend.ON_DEVICE && !isMutedForTts) {
+                    if (event is SpeechEvent.Ready ||
+                        event is SpeechEvent.PartialResult ||
+                        event is SpeechEvent.FinalResult
+                    ) {
+                        onDeviceResponded = true
+                        onDeviceWatchdogJob?.cancel()
+                    }
                     if (event is SpeechEvent.Error && sessionActive && voskEngine.isModelLoaded.value) {
                         lastFallbackNotice = event.message
+                        blackBox?.log(
+                            DiagnosticCategory.AUDIO,
+                            "Fallback automático Android STT -> Vosk",
+                            event.message
+                        )
+                        _audioHealthNote.value = "Android STT falló (${event.message}) · usando Vosk"
                         switchBackendLocked(ActiveBackend.VOSK)
                     } else if (event !is SpeechEvent.Stopped || !sessionActive) {
                         _events.tryEmit(event)
                     }
+                }
+            }
+        }
+        scope.launch {
+            voskEngine.audioLevel.collect { level ->
+                if (activeBackend == ActiveBackend.VOSK && !isMutedForTts) {
+                    _audioLevel.value = level
+                }
+            }
+        }
+        scope.launch {
+            onDeviceEngine.audioLevel.collect { level ->
+                if (activeBackend == ActiveBackend.ON_DEVICE && !isMutedForTts) {
+                    _audioLevel.value = level
+                }
+            }
+        }
+        scope.launch {
+            voskEngine.audioHealthNote.collect { note ->
+                if (activeBackend == ActiveBackend.VOSK && note != null) {
+                    _audioHealthNote.value = note
+                }
+            }
+        }
+        scope.launch {
+            onDeviceEngine.audioHealthNote.collect { note ->
+                if (activeBackend == ActiveBackend.ON_DEVICE && note != null) {
+                    _audioHealthNote.value = note
                 }
             }
         }
@@ -117,10 +184,40 @@ class HybridSpeechEngine(
         }
     }
 
+    private fun registerRecordingMonitor() {
+        val ctx = context ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val audioManager = ctx.getSystemService(AudioManager::class.java) ?: return
+        val callback = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                if (!sessionActive) return
+                val anySilenced = configs.any { it.isClientSilenced }
+                if (anySilenced) {
+                    val note = "Micrófono silenciado por Android u otra app (llamada/audio)"
+                    _audioHealthNote.value = note
+                    blackBox?.log(
+                        DiagnosticCategory.AUDIO,
+                        "AudioRecordingCallback: isClientSilenced=true",
+                        "configs=${configs.size}"
+                    )
+                } else if (configs.isNotEmpty() && _audioHealthNote.value?.contains("silenciado") == true) {
+                    _audioHealthNote.value = "Micrófono reactivado ($engineName)"
+                    blackBox?.log(DiagnosticCategory.AUDIO, "AudioRecordingCallback: micrófono recuperado")
+                }
+            }
+        }
+        recordingCallback = callback
+        runCatching { audioManager.registerAudioRecordingCallback(callback, null) }
+    }
+
     fun triggerSpanishOnDeviceDownload(): Boolean = onDeviceEngine.triggerSpanishModelDownload()
 
     override suspend fun setMutedForTts(muted: Boolean) {
         isMutedForTts = muted
+        if (muted) {
+            _audioLevel.value = 0f
+            onDeviceWatchdogJob?.cancel()
+        }
         mutex.withLock {
             if (!sessionActive) return
             if (muted) {
@@ -129,7 +226,6 @@ class HybridSpeechEngine(
                     activeBackend = ActiveBackend.NONE
                 } else if (activeBackend == ActiveBackend.VOSK) {
                     val nextTarget = resolveBackend(desiredProfile)
-                    // Only stop Vosk if we are about to hand off to Android STT (otherwise keep Vosk warm for 0ms latency!)
                     if (nextTarget != ActiveBackend.VOSK) {
                         voskEngine.stopListening()
                         activeBackend = ActiveBackend.NONE
@@ -172,6 +268,11 @@ class HybridSpeechEngine(
         sessionActive = true
         lastFallbackNotice = null
         val target = resolveBackend(desiredProfile)
+        blackBox?.log(
+            DiagnosticCategory.AUDIO,
+            "Iniciando sesión de escucha",
+            "mode=${settingsFlow.value.speechEngineMode}, profile=$desiredProfile, target=$target"
+        )
         switchBackendInternal(target)
     }
 
@@ -179,7 +280,7 @@ class HybridSpeechEngine(
         mutex.withLock {
             desiredProfile = profile
             if (!sessionActive) return
-            if (isMutedForTts) return // Will start with the right backend as soon as TTS unmutes!
+            if (isMutedForTts) return
 
             val target = resolveBackend(profile)
             if (target != activeBackend) {
@@ -191,6 +292,7 @@ class HybridSpeechEngine(
     }
 
     override suspend fun stopListening() {
+        onDeviceWatchdogJob?.cancel()
         mutex.withLock {
             sessionActive = false
             isMutedForTts = false
@@ -198,17 +300,32 @@ class HybridSpeechEngine(
             voskEngine.stopListening()
             onDeviceEngine.stopListening()
             _isListening.value = false
+            _audioLevel.value = 0f
+            _audioHealthNote.value = null
+            blackBox?.log(DiagnosticCategory.AUDIO, "Sesión de escucha detenida")
             _events.tryEmit(SpeechEvent.Stopped)
         }
     }
 
     override fun release() {
+        onDeviceWatchdogJob?.cancel()
+        recordingCallback?.let { cb ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    context?.getSystemService(AudioManager::class.java)
+                        ?.unregisterAudioRecordingCallback(cb)
+                }
+            }
+        }
+        recordingCallback = null
         sessionActive = false
         isMutedForTts = false
         activeBackend = ActiveBackend.NONE
         voskEngine.release()
         onDeviceEngine.release()
         _isListening.value = false
+        _audioLevel.value = 0f
+        _audioHealthNote.value = null
         _isModelLoaded.value = false
     }
 
@@ -250,6 +367,10 @@ class HybridSpeechEngine(
     }
 
     private suspend fun switchBackendInternal(target: ActiveBackend): Result<Unit> {
+        onDeviceWatchdogJob?.cancel()
+        onDeviceResponded = false
+        _audioLevel.value = 0f
+
         if (target == ActiveBackend.NONE) {
             _isListening.value = false
             return Result.failure(IllegalStateException("No hay ningún motor de reconocimiento de voz disponible."))
@@ -259,14 +380,13 @@ class HybridSpeechEngine(
         if (activeBackend == ActiveBackend.VOSK && target != ActiveBackend.VOSK) {
             activeBackend = ActiveBackend.NONE
             voskEngine.stopListening()
-            delay(280L)
+            delay(260L)
         } else if (activeBackend == ActiveBackend.ON_DEVICE && target != ActiveBackend.ON_DEVICE) {
             activeBackend = ActiveBackend.NONE
             onDeviceEngine.stopListening()
-            delay(280L)
+            delay(260L)
         }
 
-        // Configure Vosk grammar ONLY when Vosk is actually the target backend (never restart Vosk before handing off to On-Device!)
         if (target == ActiveBackend.VOSK) {
             applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
         } else {
@@ -282,6 +402,7 @@ class HybridSpeechEngine(
 
         if (startResult.isFailure && target == ActiveBackend.ON_DEVICE && voskEngine.isModelLoaded.value) {
             lastFallbackNotice = startResult.exceptionOrNull()?.message ?: "Fallback a Vosk"
+            blackBox?.log(DiagnosticCategory.AUDIO, "Android STT falló al arrancar -> Vosk", lastFallbackNotice.orEmpty())
             applyVoskGrammarForProfile(desiredProfile, settingsFlow.value)
             activeBackend = ActiveBackend.VOSK
             val fallback = voskEngine.startListening()
@@ -289,7 +410,31 @@ class HybridSpeechEngine(
             return fallback
         }
 
+        // Start 3.5 s Watchdog when using Android STT so a hung recognizer never leaves the app silently deaf
+        if (startResult.isSuccess && target == ActiveBackend.ON_DEVICE && voskEngine.isModelLoaded.value) {
+            onDeviceWatchdogJob = scope.launch {
+                delay(ON_DEVICE_WATCHDOG_MS)
+                if (!onDeviceResponded &&
+                    activeBackend == ActiveBackend.ON_DEVICE &&
+                    sessionActive &&
+                    !isMutedForTts
+                ) {
+                    blackBox?.log(
+                        DiagnosticCategory.AUDIO,
+                        "Watchdog: Android STT sin respuesta en ${ON_DEVICE_WATCHDOG_MS}ms -> fallback a Vosk"
+                    )
+                    lastFallbackNotice = "Watchdog sin respuesta"
+                    _audioHealthNote.value = "Android STT no respondió · cambiando a Vosk"
+                    switchBackendLocked(ActiveBackend.VOSK)
+                }
+            }
+        }
+
         _isListening.value = startResult.isSuccess
         return startResult
+    }
+
+    companion object {
+        private const val ON_DEVICE_WATCHDOG_MS = 3500L
     }
 }

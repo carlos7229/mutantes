@@ -41,6 +41,7 @@ import com.vozagent.app.ui.theme.RoseError
 fun VoiceOrb(
     state: AgentState,
     onClick: () -> Unit,
+    audioLevel: Float = 0f,
     modifier: Modifier = Modifier
 ) {
     val targetColor = when (state) {
@@ -64,7 +65,7 @@ fun VoiceOrb(
     val infiniteTransition = rememberInfiniteTransition(label = "orb_pulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
-        targetValue = if (state is AgentState.ListeningCommand || state is AgentState.WaitingForUserResponse) 1.28f else 1.14f,
+        targetValue = if (state is AgentState.ListeningCommand || state is AgentState.WaitingForUserResponse) 1.24f else 1.12f,
         animationSpec = infiniteRepeatable(
             animation = tween(
                 durationMillis = if (state is AgentState.ListeningCommand || state is AgentState.WaitingForUserResponse) 650 else 1300,
@@ -74,6 +75,7 @@ fun VoiceOrb(
         ),
         label = "pulse_scale"
     )
+    val liveScale = (pulseScale + (audioLevel.coerceIn(0f, 1f) * 0.24f)).coerceAtMost(1.42f)
 
     val icon = when (state) {
         AgentState.Idle -> Icons.Rounded.MicNone
@@ -93,9 +95,9 @@ fun VoiceOrb(
             Box(
                 modifier = Modifier
                     .size(134.dp)
-                    .scale(pulseScale)
+                    .scale(liveScale)
                     .clip(CircleShape)
-                    .background(accentColor.copy(alpha = 0.22f))
+                    .background(accentColor.copy(alpha = (0.18f + audioLevel * 0.22f).coerceAtMost(0.42f)))
             )
         }
 

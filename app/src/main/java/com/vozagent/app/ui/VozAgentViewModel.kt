@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.vozagent.app.data.llm.LocalLlmStatus
 import com.vozagent.app.data.speech.ModelStatus
 import com.vozagent.app.di.AppContainer
+import com.vozagent.app.domain.diagnostics.DiagnosticEvent
 import com.vozagent.app.domain.memory.AdaptiveMemorySnapshot
 import com.vozagent.app.domain.model.AgentRuntimeSnapshot
 import com.vozagent.app.domain.model.AgentSettings
@@ -28,7 +29,8 @@ import kotlinx.coroutines.withContext
 
 data class SystemReadiness(
     val hasMicrophonePermission: Boolean = false,
-    val hasNotificationPermission: Boolean = true
+    val hasNotificationPermission: Boolean = true,
+    val isIgnoringBatteryOptimizations: Boolean = true
 )
 
 data class InstalledAppItem(
@@ -43,6 +45,7 @@ data class VozAgentUiState(
     val modelStatus: ModelStatus = ModelStatus.NotInstalled,
     val localLlmStatus: LocalLlmStatus = LocalLlmStatus.NotInstalled,
     val adaptiveMemory: AdaptiveMemorySnapshot = AdaptiveMemorySnapshot(),
+    val diagnosticEvents: List<DiagnosticEvent> = emptyList(),
     val hasBundledModel: Boolean = false,
     val readiness: SystemReadiness = SystemReadiness(),
     val installedApps: List<InstalledAppItem> = emptyList(),
@@ -76,9 +79,10 @@ class VozAgentViewModel(
 
     private val aiStateFlow = combine(
         container.mediaPipeLlmProvider.status,
-        container.adaptiveMemoryRepository.snapshot
-    ) { llmStatus, memory ->
-        llmStatus to memory
+        container.adaptiveMemoryRepository.snapshot,
+        container.diagnosticBlackBox.events
+    ) { llmStatus, memory, diagEvents ->
+        Triple(llmStatus, memory, diagEvents)
     }
 
     val uiState: StateFlow<VozAgentUiState> = combine(
@@ -86,10 +90,11 @@ class VozAgentViewModel(
         aiStateFlow,
         installedAppsFlow,
         transientMessageFlow
-    ) { base, (llmStatus, memory), apps, message ->
+    ) { base, (llmStatus, memory, diagEvents), apps, message ->
         base.copy(
             localLlmStatus = llmStatus,
             adaptiveMemory = memory,
+            diagnosticEvents = diagEvents,
             installedApps = apps,
             transientMessage = message
         )
@@ -100,6 +105,7 @@ class VozAgentViewModel(
             modelStatus = container.modelManager.status.value,
             localLlmStatus = container.mediaPipeLlmProvider.status.value,
             adaptiveMemory = container.adaptiveMemoryRepository.snapshot.value,
+            diagnosticEvents = container.diagnosticBlackBox.events.value,
             hasBundledModel = hasBundled,
             readiness = readSystemReadiness()
         )
@@ -391,6 +397,40 @@ class VozAgentViewModel(
         }
     }
 
+    fun exportDiagnosticsReport(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val state = uiState.value
+                    val headers = listOf(
+                        "Dispositivo: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})",
+                        "Locale: ${java.util.Locale.getDefault().toLanguageTag()}",
+                        "Modo de voz: ${state.settings.speechEngineMode} | Motor activo: ${state.runtime.activeSpeechEngineLabel}",
+                        "Salud audio: ${state.runtime.audioHealthNote ?: "normal"} | On-Device STT: ${state.runtime.onDeviceSttAvailable}",
+                        "Permisos: Mic=${state.readiness.hasMicrophonePermission}, Notif=${state.readiness.hasNotificationPermission}, Accesibilidad=${state.runtime.isAccessibilityConnected}, SinRestricciónBatería=${state.readiness.isIgnoringBatteryOptimizations}",
+                        "Modelo Vosk: ${state.modelStatus} | ML Embebido: ${container.embeddedIntentClassifier?.modelVersion ?: "no"} | LLM Local: ${state.runtime.localLlmProviderName}"
+                    )
+                    val report = container.diagnosticBlackBox.formatReport(headers)
+                    appContext.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(report.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("No se pudo abrir el archivo destino.")
+                    container.diagnosticBlackBox.events.value.size
+                }
+            }
+            transientMessageFlow.value = if (result.isSuccess) {
+                "Diagnóstico exportado (${result.getOrNull() ?: 0} eventos)."
+            } else {
+                result.exceptionOrNull()?.message ?: "No se pudo exportar el diagnóstico."
+            }
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        container.diagnosticBlackBox.clear()
+        transientMessageFlow.value = "Registros de la Caja Negra borrados."
+    }
+
     fun clearHistory() {
         container.orchestrator.clearHistory()
     }
@@ -410,9 +450,15 @@ class VozAgentViewModel(
             true
         }
 
+        val powerManager = appContext.getSystemService(android.os.PowerManager::class.java)
+        val ignoringBattery = runCatching {
+            powerManager?.isIgnoringBatteryOptimizations(appContext.packageName) ?: true
+        }.getOrDefault(true)
+
         return SystemReadiness(
             hasMicrophonePermission = mic,
-            hasNotificationPermission = notif
+            hasNotificationPermission = notif,
+            isIgnoringBatteryOptimizations = ignoringBattery
         )
     }
 
