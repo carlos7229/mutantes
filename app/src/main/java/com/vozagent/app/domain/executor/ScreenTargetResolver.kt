@@ -348,11 +348,16 @@ object ScreenTargetResolver {
             if (profile.excludedIdHints.any { viewId.contains(it) }) return true
             if (profile.excludedLabelPatterns.any { normLabel.contains(it) }) return true
         }
-        // Universal status / story / ad exclusion
+        // Universal status / story / ad / VozAgent own notification exclusion
         if (normLabel.startsWith("estado de ") ||
             normLabel.contains("actualizaciones nuevas") ||
             normLabel.contains("actualizacion nueva") ||
-            normLabel.startsWith("historia de ")
+            normLabel.startsWith("historia de ") ||
+            normLabel.startsWith("ejecutando:") ||
+            normLabel.startsWith("vozagent activo") ||
+            normLabel.startsWith("esperando \"oye") ||
+            normLabel.startsWith("escuchando comando") ||
+            normLabel.startsWith("esperando respuesta:")
         ) {
             return true
         }

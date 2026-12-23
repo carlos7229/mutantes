@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.vozagent.app.domain.executor.AccessibilityGateway
 import com.vozagent.app.domain.executor.ScreenTargetResolver
 import com.vozagent.app.domain.executor.UiNodeMatcher
@@ -143,12 +144,25 @@ object AccessibilityBridge : AccessibilityGateway {
  */
 class VozAccessibilityService : AccessibilityService() {
 
+    @Volatile
+    private var lastUiMutationMs: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityBridge.attach(this)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (isIgnoredSystemOverlayPackage(pkg)) return
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_FOCUSED
+        ) {
+            lastUiMutationMs = System.currentTimeMillis()
+        }
+    }
 
     override fun onInterrupt() = Unit
 
@@ -157,10 +171,53 @@ class VozAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun activeWindowPackageName(): String? = rootInActiveWindow?.packageName?.toString()
+    /**
+     * Phase 1 Multi-Window Perception:
+     * Selects the topmost visible interactive APPLICATION window via `windows`,
+     * ignoring SystemUI notification shades (`com.android.systemui`) and soft keyboards (IME)
+     * so VozAgent never confuses its own notification or keyboard keys with the active app.
+     */
+    private fun resolveActiveAppRoot(): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        val activePkg = activeRoot?.packageName?.toString()
+        if (activeRoot != null && !isIgnoredSystemOverlayPackage(activePkg)) {
+            return activeRoot
+        }
+
+        val appWindowRoot = runCatching {
+            windows
+                .asSequence()
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedWith(
+                    compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                        .thenByDescending { it.isFocused }
+                        .thenByDescending { it.layer }
+                )
+                .mapNotNull { win ->
+                    val r = win.root ?: return@mapNotNull null
+                    val pkg = r.packageName?.toString()
+                    if (isIgnoredSystemOverlayPackage(pkg)) null else r
+                }
+                .firstOrNull()
+        }.getOrNull()
+
+        return appWindowRoot ?: activeRoot
+    }
+
+    private fun isIgnoredSystemOverlayPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        val lower = pkg.lowercase()
+        return lower == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("honeyboard") ||
+            lower.contains("swiftkey") ||
+            lower.contains("gboard")
+    }
+
+    fun activeWindowPackageName(): String? = resolveActiveAppRoot()?.packageName?.toString()
 
     fun captureSnapshot(): UiScreenSnapshot? {
-        val root = rootInActiveWindow ?: return null
+        val root = resolveActiveAppRoot() ?: return null
         val pkg = root.packageName?.toString()
         val decision = AccessibilityBridge.currentGuard()
             .checkUiInteraction(pkg, AccessibilityBridge.currentSettings())
@@ -177,7 +234,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun executeGlobalNavigation(action: GlobalNavAction): ActionExecutionResult {
-        val pkg = rootInActiveWindow?.packageName?.toString()
+        val pkg = resolveActiveAppRoot()?.packageName?.toString()
         val decision = AccessibilityBridge.currentGuard()
             .checkGlobalNavigation(action, pkg, AccessibilityBridge.currentSettings())
         if (decision is GuardDecision.Blocked) {
@@ -227,7 +284,7 @@ class VozAccessibilityService : AccessibilityService() {
         excludeEditable: Boolean = false,
         minimumScore: Double = 0.55
     ): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -265,7 +322,7 @@ class VozAccessibilityService : AccessibilityService() {
         excludeEditable: Boolean = false,
         minimumScore: Double = 0.55
     ): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -317,7 +374,7 @@ class VozAccessibilityService : AccessibilityService() {
      * Taps the specific N-th distinct visual row matching [query] chosen by the user during disambiguation.
      */
     fun clickDistinctOccurrence(query: String, occurrenceIndex: Int): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -352,7 +409,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     suspend fun clickDistinctOccurrenceVerified(query: String, occurrenceIndex: Int): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo leer la pantalla actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -403,7 +460,7 @@ class VozAccessibilityService : AccessibilityService() {
      *   so opening a chat or list row works reliably across any app.
      */
     suspend fun searchInActiveApp(query: String, openMatch: Boolean): ActionExecutionResult {
-        var initialRoot = rootInActiveWindow
+        var initialRoot = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo leer la aplicación actual.")
 
         checkActiveWindowBlocked(initialRoot)?.let { return it }
@@ -424,7 +481,7 @@ class VozAccessibilityService : AccessibilityService() {
             if (tabEntry != null) {
                 clickNodeOrGesture(tabEntry.rawNode, longClick = false, preferGesture = false)
                 delay(420L)
-                rootInActiveWindow?.let { refreshed ->
+                resolveActiveAppRoot()?.let { refreshed ->
                     initialRoot = refreshed
                     pkg = refreshed.packageName?.toString()
                     initialIndexed = collectIndexedNodes(refreshed)
@@ -482,7 +539,7 @@ class VozAccessibilityService : AccessibilityService() {
         // Poll up to 3 times for filtered results
         repeat(3) { attempt ->
             delay(if (attempt == 0) 680L else 480L)
-            val currentRoot = rootInActiveWindow ?: return@repeat
+            val currentRoot = resolveActiveAppRoot() ?: return@repeat
             val currentPkg = currentRoot.packageName?.toString()
             val indexed = collectIndexedNodes(currentRoot)
             val matches = findDistinctRowMatches(currentPkg, indexed, query, minimumScore = 0.62)
@@ -511,7 +568,7 @@ class VozAccessibilityService : AccessibilityService() {
             }
         }
 
-        val finalIndexed = rootInActiveWindow?.let { collectIndexedNodes(it) }.orEmpty()
+        val finalIndexed = resolveActiveAppRoot()?.let { collectIndexedNodes(it) }.orEmpty()
         return ActionExecutionResult(
             success = false,
             spokenFeedback = "No encontré ningún resultado para \"$query\".",
@@ -523,7 +580,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun typeIntoFocusedNode(text: String, submit: Boolean): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No puedo acceder al campo de texto actual.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -575,7 +632,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun performSwipeScroll(direction: ScrollDirection): ActionExecutionResult {
-        rootInActiveWindow?.let { root ->
+        resolveActiveAppRoot()?.let { root ->
             checkActiveWindowBlocked(root)?.let { return it }
         }
 
@@ -607,7 +664,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     fun describeVisibleScreen(): ActionExecutionResult {
-        val root = rootInActiveWindow
+        val root = resolveActiveAppRoot()
             ?: return ActionExecutionResult(false, "No pude inspeccionar la pantalla.")
 
         checkActiveWindowBlocked(root)?.let { return it }
@@ -871,7 +928,7 @@ class VozAccessibilityService : AccessibilityService() {
     }
 
     private fun hasScreenChanged(before: ScreenSignature): Boolean {
-        val afterRoot = rootInActiveWindow ?: return false
+        val afterRoot = resolveActiveAppRoot() ?: return false
         val afterPkg = afterRoot.packageName?.toString()
         if (afterPkg != before.packageName) return true
 
@@ -1001,7 +1058,7 @@ class VozAccessibilityService : AccessibilityService() {
     )
 
     companion object {
-        private const val MAX_NODES = 160
-        private const val MAX_DEPTH = 18
+        private const val MAX_NODES = 260
+        private const val MAX_DEPTH = 22
     }
 }

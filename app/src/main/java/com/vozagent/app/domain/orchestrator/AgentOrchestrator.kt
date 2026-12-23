@@ -694,12 +694,25 @@ class AgentOrchestrator(
         // Try primary/personalized transcript first, then N-best acoustic alternatives for much higher accuracy
         var matchedUtterance = finalCandidates.firstOrNull() ?: primaryUtterance
         var plan: AgentActionPlan? = null
+
+        // Phase 1: Live Screen Reasoning & Q&A first for natural questions about the visible screen
         for (candidate in finalCandidates) {
-            val interpreted = interpreter.interpret(candidate, snapshot)
-            if (interpreted != null) {
-                plan = interpreted
+            val reasoned = ScreenReasoningEngine.tryReasonAboutScreen(candidate, snapshot, screenContext)
+            if (reasoned != null) {
+                plan = reasoned
                 matchedUtterance = candidate
                 break
+            }
+        }
+
+        if (plan == null) {
+            for (candidate in finalCandidates) {
+                val interpreted = interpreter.interpret(candidate, snapshot)
+                if (interpreted != null) {
+                    plan = interpreted
+                    matchedUtterance = candidate
+                    break
+                }
             }
         }
 
@@ -942,8 +955,8 @@ class AgentOrchestrator(
             val promptRequest = lastResult.interactionPrompt
             if (!lastResult.success && promptRequest != null && settings.guidedConfirmationEnabled) {
                 val activeExternalPkg = accessibilityGateway.currentPackageName()
-                    ?.takeUnless { it.startsWith("com.vozagent.app") }
-                    ?: initialSnapshot?.packageName?.takeUnless { it.startsWith("com.vozagent.app") }
+                    ?.takeUnless { isNonLaunchableOverlayPackage(it) }
+                    ?: initialSnapshot?.packageName?.takeUnless { isNonLaunchableOverlayPackage(it) }
                 val interaction = when (promptRequest) {
                     is InteractionPrompt.DisambiguateOptions -> {
                         val quick = promptRequest.options.map { "${it.index + 1}. ${it.label}" } + "Cancelar"
@@ -1337,7 +1350,7 @@ class AgentOrchestrator(
 
     private fun buildRefocusActionsIfInVozAgent(targetPackageName: String?): List<AgentAction> {
         if (targetPackageName.isNullOrBlank()) return emptyList()
-        if (targetPackageName.startsWith("com.vozagent.app")) return emptyList()
+        if (isNonLaunchableOverlayPackage(targetPackageName)) return emptyList()
         val currentPkg = accessibilityGateway.currentPackageName() ?: return emptyList()
         return if (currentPkg.startsWith("com.vozagent.app") || currentPkg != targetPackageName) {
             listOf(
@@ -1347,6 +1360,16 @@ class AgentOrchestrator(
         } else {
             emptyList()
         }
+    }
+
+    private fun isNonLaunchableOverlayPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower.startsWith("com.vozagent.app") ||
+            lower == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("honeyboard") ||
+            lower.contains("gboard") ||
+            lower.contains("swiftkey")
     }
 
     companion object {

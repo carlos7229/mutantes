@@ -144,7 +144,10 @@ object ScreenContextAnalyzer {
 
     private val uiNoiseLabels = setOf(
         "atras", "back", "navegar hacia arriba", "navigate up", "mas opciones", "more options",
-        "inicio", "home", "recientes", "volver", "ok", "cerrar", "close"
+        "inicio", "home", "recientes", "volver", "ok", "cerrar", "close",
+        "whatsapp", "nuevo chat", "camara", "buscar", "chats", "novedades", "llamadas", "comunidades",
+        "envia mensajes a tu asistente", "preguntar a meta ai", "preguntar a meta ai o buscar", "meta ai",
+        "borrar todas las notificaciones", "silenciadas", "desactivado"
     )
 
     fun analyze(snapshot: UiScreenSnapshot?): ScreenContext {
@@ -467,6 +470,20 @@ object ScreenContextAnalyzer {
 
             ScreenAppCategory.MESSAGING -> {
                 val hint = formatHighlightsHint(context.visibleHighlights)
+                val isQuestionLike = ScreenReasoningEngine.looksLikeConversationalQuestionOrStatement(utterance)
+                if (isQuestionLike) {
+                    val prompt = if (hint.isNotBlank()) {
+                        "Estoy en ${context.appDisplayName}. $hint ¿Quieres que revise los mensajes, abra alguno de esos chats o baje la pantalla?"
+                    } else {
+                        "Estoy en ${context.appDisplayName}. ¿Quieres que lea los chats visibles, baje la pantalla o abra una conversación?"
+                    }
+                    return CriticalClarification(
+                        prompt = prompt,
+                        quickReplies = listOf("Leer pantalla", "Bajar", "Cancelar"),
+                        proposedActions = listOf(AgentAction.ReadScreen),
+                        proposedSummary = "Leer pantalla de ${context.appDisplayName}"
+                    )
+                }
                 val prompt = if (context.hasMessageComposer) {
                     "Estoy en un chat de ${context.appDisplayName}. No estoy seguro si «$utterance» es un comando o un mensaje. " +
                         "¿Quieres que lo escriba como borrador o prefieres otra acción?"
